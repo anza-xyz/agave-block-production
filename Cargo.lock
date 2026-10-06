@@ -1519,6 +1519,7 @@ name = "block-verification-stage"
 version = "5.0.0-alpha.2"
 dependencies = [
  "bytes",
+ "crossbeam-channel",
  "solana-clock",
  "solana-entry",
  "solana-hash",

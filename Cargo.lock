@@ -1523,6 +1523,8 @@ dependencies = [
  "solana-clock",
  "solana-entry",
  "solana-hash",
+ "test-case",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

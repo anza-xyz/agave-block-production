@@ -18,7 +18,7 @@ use {
 /// Maximum serialized transaction size for legacy and v0 transactions, in bytes.
 const MAX_LEGACY_AND_V0_TRANSACTION_SIZE: usize = 1232;
 const MAX_V1_SIGNATURES: usize = 12;
-const MAX_V1_ACCOUNTS: usize = 128;
+pub const MAX_V1_ACCOUNTS: usize = 128;
 
 /// Default maximum number of accounts a transaction may lock.
 /// The runtime configuration may override this limit.

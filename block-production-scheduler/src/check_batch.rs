@@ -47,6 +47,11 @@ impl CheckQueue {
         self.outstanding_packets
     }
 
+    /// Returns whether another batch has a reserved response queue slot.
+    pub(super) fn has_capacity(&self) -> bool {
+        self.outstanding_batches < self.response_capacity
+    }
+
     /// Returns the number of packets sent.
     ///
     /// Stops when every possible response has a reserved queue slot, or at the first failure.
@@ -58,7 +63,7 @@ impl CheckQueue {
         transactions: &mut impl Iterator<Item = (OwnedTransactionPtr<'a>, TpuTransactionMeta)>,
     ) -> usize {
         let mut sent_packets = 0usize;
-        'batches: while self.outstanding_batches < self.response_capacity {
+        'batches: while self.has_capacity() {
             let Some(first) = transactions.next() else {
                 break;
             };

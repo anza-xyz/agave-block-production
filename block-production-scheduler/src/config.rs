@@ -19,6 +19,9 @@ pub struct Config {
     pub log_file: Option<PathBuf>,
     pub session: SessionConfig,
     pub scheduler: SchedulerConfig,
+    /// Block engine to receive packets and bundles from. Omit to run without one.
+    #[serde(default)]
+    pub block_engine: Option<BlockEngineConfig>,
 }
 
 impl Config {
@@ -118,6 +121,23 @@ impl Default for SchedulerConfig {
             .try_into()
             .expect("embedded scheduler defaults are valid")
     }
+}
+
+/// Connection to a block engine. Has no embedded defaults, so the client only
+/// runs when the user's TOML file has a `[block_engine]` section.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockEngineConfig {
+    pub url: String,
+    pub validator_keypair_path: PathBuf,
+    /// Capacity of each block engine queue (client to verifier, verifier to scheduler) in
+    /// messages.
+    #[serde(default = "default_queue_capacity")]
+    pub queue_capacity: usize,
+}
+
+const fn default_queue_capacity() -> usize {
+    1024
 }
 
 fn defaults() -> toml::Table {

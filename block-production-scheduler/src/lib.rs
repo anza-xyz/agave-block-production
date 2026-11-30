@@ -3,11 +3,16 @@
 
 use {
     crate::{
-        check_response::TransactionState, in_flight_tracker::InFlightTracker,
-        leader_slot_metrics::LeaderSlotMetrics, progress_tracker::SchedulerState,
-        schedule::SchedulerScratch, scheduling_details::SchedulingDetails,
+        block_engine_verifier::{VerifiedMessage, spawn_verifier},
+        check_response::TransactionState,
+        in_flight_tracker::InFlightTracker,
+        leader_slot_metrics::LeaderSlotMetrics,
+        progress_tracker::SchedulerState,
+        schedule::SchedulerScratch,
+        scheduling_details::SchedulingDetails,
         transaction_container::TransactionContainer,
     },
+    agave_block_engine_client::{BlockEngineClient, BlockEngineClientConfig},
     agave_reserved_account_keys::ReservedAccountKeys,
     agave_scheduler_bindings::{
         CheckWorkerToPackMessage, PackToCheckWorkerMessage, ProgressMessage, TpuToPackMessage,
@@ -22,15 +27,28 @@ use {
         sync::atomic::{AtomicBool, Ordering},
         time::Duration,
     },
-    log::{debug, info},
+    log::{debug, info, warn},
     rts_alloc::Allocator,
     solana_clock::Slot,
+    solana_keypair::{Keypair, read_keypair_file},
     solana_pubkey::{Pubkey, PubkeyHasherBuilder},
-    std::{collections::HashSet, io::ErrorKind, thread, time::Instant},
+    std::{
+        collections::HashSet,
+        io::{self, ErrorKind},
+        path::PathBuf,
+        sync::Arc,
+        thread::{self, JoinHandle},
+        time::Instant,
+    },
+    thiserror::Error,
+    tokio_util::sync::CancellationToken,
 };
 
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
+mod block_engine_ingress;
+mod block_engine_verifier;
+mod check_batch;
 mod check_response;
 mod config;
 mod execution_response;
@@ -53,7 +71,23 @@ mod transaction_container;
 #[cfg(test)]
 mod tests;
 
-pub use config::{Config, SchedulerConfig, SessionConfig};
+pub use config::{BlockEngineConfig, Config, SchedulerConfig, SessionConfig};
+
+type BlockEngineReceiver = shaq::spsc::Consumer<VerifiedMessage>;
+
+#[derive(Debug, Error)]
+pub enum SchedulerError {
+    #[error(transparent)]
+    Handshake(#[from] ClientHandshakeError),
+    #[error("failed to read block engine keypair {}: {err}", path.display())]
+    BlockEngineKeypair { path: PathBuf, err: String },
+    #[error("failed to create block engine queue: {0}")]
+    BlockEngineQueue(shaq::error::Error),
+    #[error("failed to spawn block engine client: {0}")]
+    BlockEngineSpawn(io::Error),
+    #[error("failed to spawn block engine verifier: {0}")]
+    BlockEngineVerifierSpawn(io::Error),
+}
 
 struct Scheduler {
     state: SchedulerState,
@@ -85,6 +119,7 @@ struct Scheduler {
     max_cost_units_per_worker: u64,
     max_cost_units_per_batch: u64,
     target_entry_bytes_per_batch: u64,
+    block_engine_receiver: Option<BlockEngineReceiver>,
 }
 
 impl Scheduler {
@@ -97,6 +132,7 @@ impl Scheduler {
         max_cost_units_per_worker: u64,
         max_cost_units_per_batch: u64,
         target_entry_bytes_per_batch: u64,
+        block_engine_receiver: Option<BlockEngineReceiver>,
     ) -> Result<Self, ClientHandshakeError> {
         let ClientSession {
             allocator,
@@ -138,6 +174,7 @@ impl Scheduler {
             max_cost_units_per_batch,
             target_entry_bytes_per_batch,
             workers,
+            block_engine_receiver,
         })
     }
 
@@ -148,6 +185,7 @@ impl Scheduler {
         self.handle_slot_change();
         self.handle_check_worker_responses();
         self.handle_tpu_ingress();
+        self.handle_block_engine_ingress();
         let budget = self.pacing_budget(Instant::now(), self.scheduled_cost);
         self.schedule(budget);
         self.scheduling_details.maybe_report();
@@ -205,17 +243,32 @@ impl Scheduler {
 ///
 /// The exit flag cannot interrupt an in-progress handshake. The timeout has the syscall-level
 /// semantics of [`client::connect`], rather than imposing a deadline on the entire handshake.
-pub fn run(config: Config, exit: &AtomicBool) -> Result<(), ClientHandshakeError> {
+pub fn run(mut config: Config, exit: &Arc<AtomicBool>) -> Result<(), SchedulerError> {
+    let block_engine = config
+        .block_engine
+        .take()
+        .map(load_block_engine)
+        .transpose()?;
+
     info!("Waiting for Agave at {}", config.ipc_path.display());
     while !exit.load(Ordering::Relaxed) {
         if let Some(session) = try_connect(&config)? {
             info!("Connected to Agave at {}", config.ipc_path.display());
-            return run_session(
+            let (block_engine_receiver, block_engine) = block_engine
+                .map(|(config, identity)| spawn_block_engine(config, identity, exit))
+                .transpose()?
+                .unzip();
+            let result = run_scheduler(
                 session,
                 config.scheduler,
                 config.session.check_worker_to_pack_capacity,
+                block_engine_receiver,
                 exit,
             );
+            if let Some(block_engine) = block_engine {
+                block_engine.stop();
+            }
+            return result.map_err(Into::into);
         }
         thread::sleep(CONNECTION_RETRY_INTERVAL);
     }
@@ -230,6 +283,16 @@ pub fn run_session(
     check_response_capacity: usize,
     exit: &AtomicBool,
 ) -> Result<(), ClientHandshakeError> {
+    run_scheduler(session, config, check_response_capacity, None, exit)
+}
+
+fn run_scheduler(
+    session: ClientSession,
+    config: SchedulerConfig,
+    check_response_capacity: usize,
+    block_engine: Option<BlockEngineReceiver>,
+    exit: &AtomicBool,
+) -> Result<(), ClientHandshakeError> {
     let worker_count = session.workers.len();
     let mut scheduler = Scheduler::new(
         session,
@@ -240,6 +303,7 @@ pub fn run_session(
         config.max_cost_units_per_worker,
         config.max_cost_units_per_batch,
         config.target_entry_bytes_per_batch,
+        block_engine,
     )?;
 
     info!("Scheduler running with {worker_count} execution workers");
@@ -277,5 +341,57 @@ fn try_connect(config: &Config) -> Result<Option<ClientSession>, ClientHandshake
             Ok(None)
         }
         Err(error) => Err(error),
+    }
+}
+
+fn load_block_engine(
+    config: BlockEngineConfig,
+) -> Result<(BlockEngineConfig, Keypair), SchedulerError> {
+    let identity = read_keypair_file(&config.validator_keypair_path).map_err(|err| {
+        SchedulerError::BlockEngineKeypair {
+            path: config.validator_keypair_path.clone(),
+            err: err.to_string(),
+        }
+    })?;
+    Ok((config, identity))
+}
+
+fn spawn_block_engine(
+    config: BlockEngineConfig,
+    identity: Keypair,
+    exit: &Arc<AtomicBool>,
+) -> Result<(BlockEngineReceiver, BlockEngineHandle), SchedulerError> {
+    let capacity = config.queue_capacity;
+    let (client_producer, verifier_consumer) =
+        shaq::spsc::pair(capacity).map_err(SchedulerError::BlockEngineQueue)?;
+    let (verifier_producer, receiver) =
+        shaq::spsc::pair(capacity).map_err(SchedulerError::BlockEngineQueue)?;
+    // Detached: it stops once the scheduler sets exit.
+    spawn_verifier(verifier_consumer, verifier_producer, exit.clone())
+        .map_err(SchedulerError::BlockEngineVerifierSpawn)?;
+    let cancel = CancellationToken::new();
+    let client = BlockEngineClient::new(
+        config.url,
+        identity,
+        client_producer,
+        BlockEngineClientConfig::default(),
+    )
+    .spawn(cancel.clone())
+    .map_err(SchedulerError::BlockEngineSpawn)?;
+    Ok((receiver, BlockEngineHandle { cancel, client }))
+}
+
+#[derive(Debug)]
+struct BlockEngineHandle {
+    cancel: CancellationToken,
+    client: JoinHandle<()>,
+}
+
+impl BlockEngineHandle {
+    fn stop(self) {
+        self.cancel.cancel();
+        if self.client.join().is_err() {
+            warn!("Block engine client thread panicked");
+        }
     }
 }

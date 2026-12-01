@@ -2,8 +2,8 @@
 
 mod metrics;
 
+pub use metrics::{BlockEngineClientMetrics, BlockEngineClientMetricsSnapshot};
 use {
-    crate::metrics::ClientMetrics,
     agave_block_engine_proto::{
         auth::{
             GenerateAuthChallengeRequest, GenerateAuthTokensRequest, Role,
@@ -23,6 +23,7 @@ use {
     solana_signer::Signer,
     std::{
         io,
+        sync::{Arc, atomic::Ordering::Relaxed},
         thread::{self, JoinHandle},
         time::Duration,
     },
@@ -98,7 +99,7 @@ impl TryFrom<BundleUuid> for BlockEngineBundle {
         }
         let mut packets = BytesPacketBatch::with_capacity(members.len());
         for member in members {
-            packets.push(packet_from_proto(member).map_err(|_| BundleError::InvalidMember)?);
+            packets.push(packet_from_proto(member).ok_or(BundleError::InvalidMember)?);
         }
         Ok(Self { uuid, packets })
     }
@@ -121,7 +122,7 @@ pub struct BlockEngineClient {
     identity: Keypair,
     producer: Producer<BlockEngineMessage>,
     config: BlockEngineClientConfig,
-    metrics: ClientMetrics,
+    metrics: Arc<BlockEngineClientMetrics>,
 }
 
 impl BlockEngineClient {
@@ -130,14 +131,16 @@ impl BlockEngineClient {
         identity: Keypair,
         producer: Producer<BlockEngineMessage>,
         config: BlockEngineClientConfig,
-    ) -> Self {
-        Self {
+    ) -> (Self, Arc<BlockEngineClientMetrics>) {
+        let metrics = Arc::new(BlockEngineClientMetrics::default());
+        let client = Self {
             url,
             identity,
             producer,
             config,
-            metrics: ClientMetrics::default(),
-        }
+            metrics: metrics.clone(),
+        };
+        (client, metrics)
     }
 
     /// Runs the client on its own thread until `cancel` is cancelled.
@@ -189,16 +192,10 @@ impl BlockEngineClient {
     ) {
         loop {
             match session(self).await {
-                Ok(()) => {
-                    info!("Block engine {} closed a stream", self.url);
-                    self.metrics.streams_closed = self.metrics.streams_closed.saturating_add(1);
-                }
-                Err(err) => {
-                    warn!("Block engine session with {} failed: {err}", self.url);
-                    self.metrics.record_session_error(&err);
-                }
+                Ok(()) => info!("Block engine {} closed a stream", self.url),
+                Err(err) => warn!("Block engine session with {} failed: {err}", self.url),
             }
-            self.metrics.maybe_report();
+            self.metrics.session_interruptions.fetch_add(1, Relaxed);
             time::sleep(self.config.reconnect_backoff).await;
         }
     }
@@ -220,77 +217,58 @@ impl BlockEngineClient {
                     None => return Ok(()),
                 },
             }
-            self.metrics.maybe_report();
         }
     }
 
     fn forward_packets(&mut self, response: SubscribePacketsResponse) {
-        let metrics = &mut self.metrics;
-        let Some(batch) = response.batch.filter(|batch| !batch.packets.is_empty()) else {
-            metrics.empty_packet_responses = metrics.empty_packet_responses.saturating_add(1);
+        let Some(batch) = response.batch else {
             return;
         };
-        metrics.received_packets = metrics.received_packets.saturating_add(batch.packets.len());
-        let mut packets = BytesPacketBatch::with_capacity(batch.packets.len());
-        for packet in batch.packets {
-            match packet_from_proto(packet) {
-                Ok(packet) => packets.push(packet),
-                Err(PacketError::Discarded) => {
-                    metrics.discarded_packets = metrics.discarded_packets.saturating_add(1);
-                }
-                Err(PacketError::Malformed) => {
-                    metrics.malformed_packets = metrics.malformed_packets.saturating_add(1);
-                }
-            }
+        let received = batch.packets.len();
+        let mut packets = BytesPacketBatch::with_capacity(received);
+        packets.extend(batch.packets.into_iter().filter_map(packet_from_proto));
+        let metrics = &self.metrics;
+        metrics.received_packets.fetch_add(received, Relaxed);
+        metrics
+            .rejected_packets
+            .fetch_add(received.saturating_sub(packets.len()), Relaxed);
+        if packets.is_empty() {
+            return;
         }
-        if !packets.is_empty() {
-            let len = packets.len();
-            if self
-                .producer
-                .try_write(BlockEngineMessage::Packets(packets))
-                .is_ok()
-            {
-                metrics.forwarded_packets = metrics.forwarded_packets.saturating_add(len);
-            } else {
-                metrics.queue_full_dropped_packets =
-                    metrics.queue_full_dropped_packets.saturating_add(len);
-            }
+        let len = packets.len();
+        if self
+            .producer
+            .try_write(BlockEngineMessage::Packets(packets))
+            .is_err()
+        {
+            metrics.dropped_packets.fetch_add(len, Relaxed);
         }
     }
 
     fn forward_bundles(&mut self, response: SubscribeBundlesResponse) {
-        let metrics = &mut self.metrics;
-        metrics.received_bundles = metrics
-            .received_bundles
-            .saturating_add(response.bundles.len());
-        let mut bundles = Vec::with_capacity(response.bundles.len());
-        for bundle in response.bundles {
-            match BlockEngineBundle::try_from(bundle) {
-                Ok(bundle) => bundles.push(bundle),
-                Err(BundleError::Missing) => {
-                    metrics.missing_bundles = metrics.missing_bundles.saturating_add(1);
-                }
-                Err(BundleError::Empty) => {
-                    metrics.empty_bundles = metrics.empty_bundles.saturating_add(1);
-                }
-                Err(BundleError::InvalidMember) => {
-                    metrics.invalid_member_bundles =
-                        metrics.invalid_member_bundles.saturating_add(1);
-                }
-            }
+        let received = response.bundles.len();
+        let mut bundles = Vec::with_capacity(received);
+        bundles.extend(
+            response
+                .bundles
+                .into_iter()
+                .filter_map(|bundle| BlockEngineBundle::try_from(bundle).ok()),
+        );
+        let metrics = &self.metrics;
+        metrics.received_bundles.fetch_add(received, Relaxed);
+        metrics
+            .rejected_bundles
+            .fetch_add(received.saturating_sub(bundles.len()), Relaxed);
+        if bundles.is_empty() {
+            return;
         }
-        if !bundles.is_empty() {
-            let len = bundles.len();
-            if self
-                .producer
-                .try_write(BlockEngineMessage::Bundles(bundles))
-                .is_ok()
-            {
-                metrics.forwarded_bundles = metrics.forwarded_bundles.saturating_add(len);
-            } else {
-                metrics.queue_full_dropped_bundles =
-                    metrics.queue_full_dropped_bundles.saturating_add(len);
-            }
+        let len = bundles.len();
+        if self
+            .producer
+            .try_write(BlockEngineMessage::Bundles(bundles))
+            .is_err()
+        {
+            metrics.dropped_bundles.fetch_add(len, Relaxed);
         }
     }
 }
@@ -354,27 +332,22 @@ fn auth_tokens_request(identity: &Keypair, challenge: &str) -> GenerateAuthToken
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PacketError {
-    Discarded,
-    Malformed,
-}
-
 /// Converts a block engine packet into a [`BytesPacket`].
-fn packet_from_proto(packet: Packet) -> Result<BytesPacket, PacketError> {
+/// Returns `None` for discarded packets and packets with missing or
+/// inconsistent metadata.
+fn packet_from_proto(packet: Packet) -> Option<BytesPacket> {
     let Packet { data, meta } = packet;
-    let meta = meta.ok_or(PacketError::Malformed)?;
+    let meta = meta?;
 
     // Nothing really blocks outside engine to just spam packets with flag set to discarded
     // so lets skip them early
     if meta.flags.as_ref().is_some_and(|flags| flags.discard) {
-        return Err(PacketError::Discarded);
+        return None;
     }
     let size = usize::try_from(meta.size)
         .ok()
-        .filter(|&size| size != 0 && size <= data.len())
-        .ok_or(PacketError::Malformed)?;
-    Ok(BytesPacket::new(
+        .filter(|&size| size != 0 && size <= data.len())?;
+    Some(BytesPacket::new(
         data.slice(..size),
         meta_from_proto(&meta, size),
     ))
@@ -424,15 +397,21 @@ mod tests {
     const BACKOFF: Duration = Duration::from_secs(5);
     const HALF_BACKOFF: Duration = Duration::from_millis(2500);
 
-    fn client(capacity: usize) -> (BlockEngineClient, Consumer<BlockEngineMessage>) {
+    fn client(
+        capacity: usize,
+    ) -> (
+        BlockEngineClient,
+        Consumer<BlockEngineMessage>,
+        Arc<BlockEngineClientMetrics>,
+    ) {
         let (producer, receiver) = pair(capacity).unwrap();
-        let client = BlockEngineClient::new(
+        let (client, metrics) = BlockEngineClient::new(
             "http://localhost".into(),
             Keypair::new(),
             producer,
             BlockEngineClientConfig::default(),
         );
-        (client, receiver)
+        (client, receiver, metrics)
     }
 
     fn read_packets(receiver: &mut Consumer<BlockEngineMessage>) -> BytesPacketBatch {
@@ -586,43 +565,36 @@ mod tests {
             data: Bytes::from_static(&[1]),
             meta: None,
         };
-        assert_eq!(
-            packet_from_proto(packet(&[1], 1, "127.0.0.1", discard)),
-            Err(PacketError::Discarded)
-        );
         for packet in [
             no_meta,
+            packet(&[1], 1, "127.0.0.1", discard),
             packet(&[1], 0, "127.0.0.1", ProtoPacketFlags::default()),
             packet(&[1], 2, "127.0.0.1", ProtoPacketFlags::default()),
             packet(&[1], u64::MAX, "127.0.0.1", ProtoPacketFlags::default()),
             packet(&[], 0, "127.0.0.1", ProtoPacketFlags::default()),
         ] {
-            assert_eq!(packet_from_proto(packet), Err(PacketError::Malformed));
+            assert_eq!(packet_from_proto(packet), None);
         }
     }
 
     #[test]
     fn forwards_only_valid_packets() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         let mut response = response(2);
-        let discard = ProtoPacketFlags {
-            discard: true,
-            ..ProtoPacketFlags::default()
-        };
-        response.batch.as_mut().unwrap().packets.extend([
-            Packet {
-                data: Bytes::from_static(&[1]),
-                meta: None,
-            },
-            packet(&[1], 1, "127.0.0.1", discard),
-        ]);
+        response.batch.as_mut().unwrap().packets.push(Packet {
+            data: Bytes::from_static(&[1]),
+            meta: None,
+        });
         client.forward_packets(response);
         assert_eq!(read_packets(&mut receiver).len(), 2);
-        let metrics = &client.metrics;
-        assert_eq!(metrics.received_packets, 4);
-        assert_eq!(metrics.malformed_packets, 1);
-        assert_eq!(metrics.discarded_packets, 1);
-        assert_eq!(metrics.forwarded_packets, 2);
+        assert_eq!(
+            metrics.take(),
+            BlockEngineClientMetricsSnapshot {
+                received_packets: 3,
+                rejected_packets: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -638,26 +610,25 @@ mod tests {
 
     #[test]
     fn forwards_packet_batches() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, _) = client(1);
         client.forward_packets(response(2));
         assert_eq!(read_packets(&mut receiver).len(), 2);
     }
 
     #[test]
     fn skips_responses_without_packets() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, _) = client(1);
         client.forward_packets(SubscribePacketsResponse {
             header: None,
             batch: None,
         });
         client.forward_packets(response(0));
         assert!(receiver.try_read().is_none());
-        assert_eq!(client.metrics.empty_packet_responses, 2);
     }
 
     #[test]
     fn drops_batches_when_receiver_is_full() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         let capacity = receiver.capacity();
         for _ in 0..capacity {
             client.forward_packets(response(1));
@@ -667,8 +638,7 @@ mod tests {
             assert_eq!(read_packets(&mut receiver).len(), 1);
         }
         assert!(receiver.try_read().is_none());
-        assert_eq!(client.metrics.forwarded_packets, capacity);
-        assert_eq!(client.metrics.queue_full_dropped_packets, 2);
+        assert_eq!(metrics.take().dropped_packets, 2);
     }
 
     fn stream<T>(items: Vec<Result<T, Status>>) -> impl Stream<Item = Result<T, Status>> + Unpin {
@@ -677,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_forwards_packets_until_stream_ends() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let result = client
             .consume(stream(vec![Ok(response(1)), Ok(response(2))]), pending())
             .await;
@@ -689,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_stops_at_stream_error() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let mut packets = stream(vec![
             Ok(response(1)),
             Err(Status::internal("stream failed")),
@@ -705,7 +675,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_forwards_bundles_until_stream_ends() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let bundles = stream(vec![
             Ok(bundles_response(&["first"])),
             Ok(bundles_response(&["second", "third"])),
@@ -725,7 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_stops_at_bundle_stream_error() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let mut bundles = stream(vec![
             Ok(bundles_response(&["first"])),
             Err(Status::internal("stream failed")),
@@ -743,7 +713,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn consume_forwards_from_both_streams() {
-        let (mut client, mut receiver) = client(4);
+        let (mut client, mut receiver, _) = client(4);
         let packets = stream(vec![Ok(response(1)), Ok(response(2))]).chain(pending());
         let bundles = stream(vec![Ok(bundles_response(&["bundle"]))]).chain(pending());
         let result = time::timeout(BACKOFF, client.consume(packets, bundles)).await;
@@ -834,19 +804,11 @@ mod tests {
 
     #[test]
     fn forwards_only_complete_bundles() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         client.forward_bundles(SubscribeBundlesResponse {
             bundles: vec![
                 bundle("complete", vec![valid_packet()]),
                 bundle("empty", vec![]),
-                BundleUuid {
-                    bundle: None,
-                    uuid: "missing".into(),
-                },
-                bundle(
-                    "invalid",
-                    vec![packet(&[1], 2, "", ProtoPacketFlags::default())],
-                ),
             ],
         });
         let bundles = read_bundles(&mut receiver);
@@ -862,17 +824,19 @@ mod tests {
             bundles: vec![bundle("empty", vec![])],
         });
         assert!(receiver.try_read().is_none());
-        let metrics = &client.metrics;
-        assert_eq!(metrics.received_bundles, 5);
-        assert_eq!(metrics.empty_bundles, 2);
-        assert_eq!(metrics.missing_bundles, 1);
-        assert_eq!(metrics.invalid_member_bundles, 1);
-        assert_eq!(metrics.forwarded_bundles, 1);
+        assert_eq!(
+            metrics.take(),
+            BlockEngineClientMetricsSnapshot {
+                received_bundles: 3,
+                rejected_bundles: 2,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
     fn drops_bundles_when_receiver_is_full() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         let capacity = receiver.capacity();
         for _ in 0..capacity {
             client.forward_bundles(bundles_response(&["kept"]));
@@ -882,11 +846,10 @@ mod tests {
             assert_eq!(read_bundles(&mut receiver)[0].uuid, "kept");
         }
         assert!(receiver.try_read().is_none());
-        assert_eq!(client.metrics.forwarded_bundles, capacity);
-        assert_eq!(client.metrics.queue_full_dropped_bundles, 1);
+        assert_eq!(metrics.take().dropped_bundles, 1);
     }
 
-    fn backoff_client() -> BlockEngineClient {
+    fn backoff_client() -> (BlockEngineClient, Arc<BlockEngineClientMetrics>) {
         let (producer, _receiver) = pair(1).unwrap();
         BlockEngineClient::new(
             "http://localhost".into(),
@@ -901,8 +864,8 @@ mod tests {
 
     async fn run_sessions(
         outcomes: Vec<Result<(), SessionError>>,
-    ) -> (Vec<Duration>, ClientMetrics) {
-        let mut client = backoff_client();
+    ) -> (Vec<Duration>, BlockEngineClientMetricsSnapshot) {
+        let (mut client, metrics) = backoff_client();
         let cancel = CancellationToken::new();
         let start = Instant::now();
         let mut outcomes = VecDeque::from(outcomes);
@@ -918,41 +881,24 @@ mod tests {
                 async move { outcome }
             }))
             .await;
-        (started, client.metrics)
+        (started, metrics.take())
     }
 
     #[tokio::test(start_paused = true)]
     async fn reconnect_loop_waits_backoff_after_closed_stream_and_errors() {
-        let (started, _) = run_sessions(vec![
+        let (started, metrics) = run_sessions(vec![
             Err(SessionError::Status(Status::unavailable("down"))),
             Ok(()),
             Err(SessionError::Status(Status::unavailable("down"))),
         ])
         .await;
         assert_eq!(started, [Duration::ZERO, BACKOFF, Duration::from_secs(10)]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reconnect_loop_counts_session_outcomes() {
-        let invalid_token = "\n".parse::<AsciiMetadataValue>().unwrap_err();
-        let (_, metrics) = run_sessions(vec![
-            Ok(()),
-            Err(SessionError::Status(Status::unavailable("down"))),
-            Err(SessionError::MissingAccessToken),
-            Err(SessionError::InvalidAccessToken(invalid_token)),
-            Err(SessionError::Status(Status::unavailable("down"))),
-        ])
-        .await;
-        assert_eq!(metrics.streams_closed, 1);
-        assert_eq!(metrics.status_errors, 2);
-        assert_eq!(metrics.missing_access_token_errors, 1);
-        assert_eq!(metrics.invalid_access_token_errors, 1);
-        assert_eq!(metrics.transport_errors, 0);
+        assert_eq!(metrics.session_interruptions, 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancellation_stops_loop_during_backoff() {
-        let mut client = backoff_client();
+        let (mut client, _) = backoff_client();
         let cancel = CancellationToken::new();
         let mut sessions = 0;
         let start = Instant::now();

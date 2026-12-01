@@ -77,7 +77,6 @@ dependencies = [
  "log",
  "shaq",
  "solana-keypair",
- "solana-metrics",
  "solana-perf",
  "solana-signature",
  "solana-signer",

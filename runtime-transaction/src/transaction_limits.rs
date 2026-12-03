@@ -16,6 +16,10 @@ use {
 
 /// Maximum serialized transaction size for legacy and v0 transactions, in bytes.
 const MAX_LEGACY_AND_V0_TRANSACTION_SIZE: usize = 1232;
+/// Maximum serialized transaction size for v1 transactions, in bytes.
+pub const MAX_V1_TRANSACTION_SIZE: usize = 4096;
+/// Maximum serialized transaction size for v1 transactions once SIMD-0742 is active, in bytes.
+pub const MAX_V1_TRANSACTION_SIZE_SIMD_0742: usize = 8192;
 const MAX_V1_SIGNATURES: usize = 12;
 const MAX_V1_ACCOUNTS: usize = 96;
 
@@ -59,7 +63,7 @@ pub(crate) fn validate_transaction_limits(
             (MAX_LEGACY_AND_V0_TRANSACTION_SIZE, None, None)
         }
         TransactionVersion::Number(1) => (
-            v1::MAX_TRANSACTION_SIZE,
+            MAX_V1_TRANSACTION_SIZE_SIMD_0742,
             Some(MAX_V1_SIGNATURES),
             Some(MAX_V1_ACCOUNTS),
         ),
@@ -370,7 +374,7 @@ mod tests {
             TransactionVersion::V1,
         ] {
             let max_size = if matches!(version, TransactionVersion::V1) {
-                v1::MAX_TRANSACTION_SIZE
+                MAX_V1_TRANSACTION_SIZE_SIMD_0742
             } else {
                 MAX_LEGACY_AND_V0_TRANSACTION_SIZE
             };

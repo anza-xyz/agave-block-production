@@ -163,7 +163,9 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime_transaction::{
-        runtime_transaction::RuntimeTransaction, transaction_meta::TransactionConfiguration,
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::{MAX_V1_TRANSACTION_SIZE, MAX_V1_TRANSACTION_SIZE_SIMD_0742},
+        transaction_meta::TransactionConfiguration,
         transaction_with_meta::TransactionWithMeta,
     },
     solana_sdk_ids::{bpf_loader_upgradeable, incinerator, native_loader, system_program},
@@ -5629,6 +5631,17 @@ impl Bank {
         }
     }
 
+    /// Maximum serialized size of a transaction with `version` at this bank.
+    pub fn max_transaction_size(&self, version: TransactionVersion) -> usize {
+        match version {
+            TransactionVersion::Legacy | TransactionVersion::V0 => PACKET_DATA_SIZE,
+            TransactionVersion::V1 if self.feature_set.snapshot().increase_tx_v1_size_limit => {
+                MAX_V1_TRANSACTION_SIZE_SIMD_0742
+            }
+            TransactionVersion::V1 => MAX_V1_TRANSACTION_SIZE,
+        }
+    }
+
     /// Verify the transaction signatures, hash and other metadata.
     pub fn verify_transaction<D>(
         &self,
@@ -5638,10 +5651,7 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
-        let max_transaction_size = match tx.version() {
-            TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
-            _ => PACKET_DATA_SIZE,
-        };
+        let max_transaction_size = self.max_transaction_size(tx.version());
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.

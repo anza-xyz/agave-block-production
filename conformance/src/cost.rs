@@ -9,7 +9,10 @@ use {
     solana_cost_model::{cost_model::CostModel, transaction_cost::TransactionCost},
     solana_message::VersionedMessage,
     solana_packet::PACKET_DATA_SIZE,
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::RuntimeTransaction,
+        transaction_limits::MAX_V1_TRANSACTION_SIZE_SIMD_0742,
+    },
     solana_signature::Signature,
     solana_svm::conformance::{
         feature_set::feature_set_from_proto, versioned_message::versioned_message_from_proto,
@@ -47,7 +50,7 @@ fn runtime_transaction_from_proto(
     };
 
     let max_size = match versioned_tx.message {
-        VersionedMessage::V1(_) => solana_message::v1::MAX_TRANSACTION_SIZE,
+        VersionedMessage::V1(_) => MAX_V1_TRANSACTION_SIZE_SIMD_0742,
         _ => PACKET_DATA_SIZE,
     } as u64;
     let serialized_size =

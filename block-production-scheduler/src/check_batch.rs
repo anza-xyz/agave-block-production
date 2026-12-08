@@ -1,52 +1,112 @@
 use {
-    crate::tpu_ingress::TpuTransactionMeta,
-    agave_scheduler_bindings::PackToCheckWorkerMessage,
+    agave_scheduler_bindings::{PackToCheckWorkerMessage, check_message_flags},
     agave_scheduling_utils::transaction_ptr::{OwnedTransactionPtr, TransactionPtrBatch},
     core::mem::ManuallyDrop,
     rts_alloc::Allocator,
 };
 
 pub(super) const MAX_PACKETS_PER_CHECK_BATCH: usize = 16;
+pub(super) const CHECK_FLAGS: u16 = check_message_flags::AGE_NONCE_CHECKS
+    | check_message_flags::LOAD_FEE_PAYER_BALANCE
+    | check_message_flags::LOAD_ADDRESS_LOOKUP_TABLES
+    | check_message_flags::CALCULATE_SCHEDULING_DETAILS;
 
 pub(super) type RawCheckBatch<'a> =
     TransactionPtrBatch<'a, TpuTransactionMeta, MAX_PACKETS_PER_CHECK_BATCH>;
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Dispatched {
-    pub(super) batches: usize,
-    pub(super) packets: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub(super) struct TpuTransactionMeta {
+    pub(super) flags: u8,
+    pub(super) src_addr: [u8; 16],
 }
 
-/// Transactions not sent remain in the iterator.
-pub(super) fn dispatch_to_check<'a>(
-    allocator: &'a Allocator,
-    queue: &shaq::mpmc::Producer<PackToCheckWorkerMessage>,
-    flags: u16,
-    max_batches: usize,
-    transactions: &mut impl Iterator<Item = (OwnedTransactionPtr<'a>, TpuTransactionMeta)>,
-) -> Dispatched {
-    let mut dispatched = Dispatched::default();
-    'batches: while dispatched.batches < max_batches {
-        let Some(first) = transactions.next() else {
-            break;
-        };
-        let Some(mut batch) = CheckBatch::allocate(allocator) else {
-            break;
-        };
-        let members = core::iter::once(first)
-            .chain(transactions.by_ref().take(MAX_PACKETS_PER_CHECK_BATCH - 1));
-        for (transaction, metadata) in members {
-            if !batch.try_push(transaction, metadata) {
-                break 'batches;
-            }
+/// Sends batches to check workers and tracks those awaiting a response.
+pub(super) struct CheckQueue {
+    sender: shaq::mpmc::Producer<PackToCheckWorkerMessage>,
+    /// Minimum response queue capacity requested during the handshake.
+    response_capacity: usize,
+    outstanding_batches: usize,
+    outstanding_packets: usize,
+}
+
+impl CheckQueue {
+    pub(super) fn new(
+        sender: shaq::mpmc::Producer<PackToCheckWorkerMessage>,
+        response_capacity: usize,
+    ) -> Self {
+        Self {
+            sender,
+            response_capacity,
+            outstanding_batches: 0,
+            outstanding_packets: 0,
         }
-        let Some(count) = batch.try_send(queue, flags) else {
-            break;
-        };
-        dispatched.batches = dispatched.batches.wrapping_add(1);
-        dispatched.packets = dispatched.packets.saturating_add(count);
     }
-    dispatched
+
+    pub(super) fn outstanding_packets(&self) -> usize {
+        self.outstanding_packets
+    }
+
+    /// Returns the number of packets sent.
+    ///
+    /// Stops when every possible response has a reserved queue slot, or at the first failure.
+    /// Transactions already taken for a batch that fails to allocate, fill or send are freed,
+    /// the rest remain in the iterator.
+    pub(super) fn dispatch<'a>(
+        &mut self,
+        allocator: &'a Allocator,
+        transactions: &mut impl Iterator<Item = (OwnedTransactionPtr<'a>, TpuTransactionMeta)>,
+    ) -> usize {
+        let mut sent_packets = 0usize;
+        'batches: while self.outstanding_batches < self.response_capacity {
+            let Some(first) = transactions.next() else {
+                break;
+            };
+            let Some(mut batch) = CheckBatch::allocate(allocator) else {
+                break;
+            };
+            let members = core::iter::once(first)
+                .chain(transactions.by_ref().take(MAX_PACKETS_PER_CHECK_BATCH - 1));
+            for (transaction, metadata) in members {
+                if !batch.try_push(transaction, metadata) {
+                    break 'batches;
+                }
+            }
+            let Some(count) = batch.try_send(&self.sender) else {
+                break;
+            };
+            self.outstanding_batches = self.outstanding_batches.wrapping_add(1);
+            self.outstanding_packets = self.outstanding_packets.saturating_add(count);
+            sent_packets = sent_packets.saturating_add(count);
+        }
+        sent_packets
+    }
+
+    /// Releases the slot of a batch returned by a check worker.
+    pub(super) fn complete(&mut self, batch: &RawCheckBatch) {
+        self.outstanding_batches = self
+            .outstanding_batches
+            .checked_sub(1)
+            .expect("check response must have an outstanding batch");
+        self.outstanding_packets = self.outstanding_packets.saturating_sub(batch.len());
+    }
+
+    #[cfg(test)]
+    pub(super) fn outstanding_batches(&self) -> usize {
+        self.outstanding_batches
+    }
+
+    #[cfg(test)]
+    pub(super) fn sender(&self) -> &shaq::mpmc::Producer<PackToCheckWorkerMessage> {
+        &self.sender
+    }
+
+    /// Counts a batch a test sent without [`Self::dispatch`].
+    #[cfg(test)]
+    pub(super) fn track_sent(&mut self, packets: usize) {
+        self.outstanding_batches = self.outstanding_batches.wrapping_add(1);
+        self.outstanding_packets = self.outstanding_packets.saturating_add(packets);
+    }
 }
 
 /// Owns a batch container and its transactions, freeing both on drop unless sent to a queue.
@@ -76,15 +136,11 @@ impl<'a> CheckBatch<'a> {
     ///
     /// On success, the scheduler must free the batch and transactions only after receiving
     /// the worker response.
-    fn try_send(
-        self,
-        queue: &shaq::mpmc::Producer<PackToCheckWorkerMessage>,
-        flags: u16,
-    ) -> Option<usize> {
+    fn try_send(self, queue: &shaq::mpmc::Producer<PackToCheckWorkerMessage>) -> Option<usize> {
         let count = self.batch.len();
         let message = PackToCheckWorkerMessage {
             batch: self.batch.to_sharable_transaction_batch_region(),
-            flags,
+            flags: CHECK_FLAGS,
         };
         queue.try_write(message).ok()?;
         core::mem::forget(self);
@@ -105,9 +161,8 @@ impl Drop for CheckBatch<'_> {
 #[cfg(test)]
 mod tests {
     use {
-        super::*,
-        crate::tests::setup,
-        agave_scheduler_bindings::{SharableTransactionRegion, check_message_flags},
+        super::*, crate::tests::setup_with_capacities,
+        agave_scheduler_bindings::SharableTransactionRegion,
     };
 
     fn transaction(allocator: &Allocator) -> OwnedTransactionPtr<'_> {
@@ -127,9 +182,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_sends_flags_and_leaves_unsent_transactions() {
-        const FLAGS: u16 = check_message_flags::STATUS_CACHE_CHECKS;
-        let (scheduler, agave) = setup(2);
+    fn dispatch_stops_at_response_capacity_and_leaves_unsent_transactions() {
+        let (mut scheduler, agave) = setup_with_capacities(4, 1, 1, 2, 2);
         let meta = TpuTransactionMeta {
             flags: 0,
             src_addr: [0; 16],
@@ -137,27 +191,22 @@ mod tests {
         let mut transactions = (0..2 * MAX_PACKETS_PER_CHECK_BATCH + 1)
             .map(|_| (transaction(&scheduler.allocator), meta));
 
-        let dispatched = dispatch_to_check(
-            &scheduler.allocator,
-            &scheduler.check_sender,
-            FLAGS,
-            1,
-            &mut transactions,
-        );
+        let sent_packets = scheduler
+            .check_queue
+            .dispatch(&scheduler.allocator, &mut transactions);
+        assert_eq!(sent_packets, MAX_PACKETS_PER_CHECK_BATCH);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 1);
         assert_eq!(
-            dispatched,
-            Dispatched {
-                batches: 1,
-                packets: MAX_PACKETS_PER_CHECK_BATCH,
-            }
+            scheduler.check_queue.outstanding_packets(),
+            MAX_PACKETS_PER_CHECK_BATCH
         );
         assert_eq!(transactions.count(), MAX_PACKETS_PER_CHECK_BATCH + 1);
 
         let receiver = &agave.check_workers[0].pack_to_check_worker;
         let message = receiver.try_read().unwrap();
-        assert_eq!(message.flags, FLAGS);
+        assert_eq!(message.flags, CHECK_FLAGS);
         assert!(receiver.try_read().is_none());
-        // SAFETY: no workers run here; the received batch is exclusively owned by this test.
+        // SAFETY: no workers run here. The received batch is exclusively owned by this test.
         let batch = unsafe {
             RawCheckBatch::from_sharable_transaction_batch_region(
                 &message.batch,
@@ -165,6 +214,9 @@ mod tests {
             )
         };
         assert_eq!(batch.len(), MAX_PACKETS_PER_CHECK_BATCH);
+        scheduler.check_queue.complete(&batch);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         // SAFETY: this test exclusively owns the batch and its transactions.
         unsafe { batch.free_with_transactions() };
         assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);

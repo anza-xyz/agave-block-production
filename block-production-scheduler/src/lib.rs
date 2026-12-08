@@ -3,15 +3,13 @@
 
 use {
     crate::{
-        check_response::TransactionState, in_flight_tracker::InFlightTracker,
-        leader_slot_metrics::LeaderSlotMetrics, progress_tracker::SchedulerState,
-        schedule::SchedulerScratch, scheduling_details::SchedulingDetails,
-        transaction_container::TransactionContainer,
+        check_batch::CheckQueue, check_response::TransactionState,
+        in_flight_tracker::InFlightTracker, leader_slot_metrics::LeaderSlotMetrics,
+        progress_tracker::SchedulerState, schedule::SchedulerScratch,
+        scheduling_details::SchedulingDetails, transaction_container::TransactionContainer,
     },
     agave_reserved_account_keys::ReservedAccountKeys,
-    agave_scheduler_bindings::{
-        CheckWorkerToPackMessage, PackToCheckWorkerMessage, ProgressMessage, TpuToPackMessage,
-    },
+    agave_scheduler_bindings::{CheckWorkerToPackMessage, ProgressMessage, TpuToPackMessage},
     agave_scheduler_handshake::{
         ClientCheckWorkerSession, ClientHandshakeError, ClientSession, ClientWorkerSession, client,
     },
@@ -70,11 +68,7 @@ struct Scheduler {
     allocator: Allocator,
     tpu_receiver: shaq::spsc::Consumer<TpuToPackMessage>,
     progress_receiver: shaq::spsc::Consumer<ProgressMessage>,
-    check_sender: shaq::mpmc::Producer<PackToCheckWorkerMessage>,
-    outstanding_check_packets: usize,
-    outstanding_check_batches: usize,
-    /// Minimum response queue capacity requested during the handshake.
-    check_response_capacity: usize,
+    check_queue: CheckQueue,
     transactions: TransactionContainer<TransactionState>,
     scheduling_scratch: SchedulerScratch,
     filter_keys: HashSet<Pubkey, PubkeyHasherBuilder>,
@@ -124,10 +118,7 @@ impl Scheduler {
             allocator,
             tpu_receiver: tpu_to_pack,
             progress_receiver: progress_tracker,
-            check_sender: pack_to_check_worker,
-            outstanding_check_packets: 0,
-            outstanding_check_batches: 0,
-            check_response_capacity,
+            check_queue: CheckQueue::new(pack_to_check_worker, check_response_capacity),
             transactions: TransactionContainer::with_capacity(transaction_state_capacity),
             scheduling_scratch: SchedulerScratch::new(transaction_state_capacity),
             filter_keys,

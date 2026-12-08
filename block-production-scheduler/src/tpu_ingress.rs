@@ -1,6 +1,5 @@
 use {
-    crate::{Scheduler, check_batch::dispatch_to_check, progress_tracker::SchedulerState},
-    agave_scheduler_bindings::check_message_flags,
+    crate::{Scheduler, check_batch::TpuTransactionMeta, progress_tracker::SchedulerState},
     agave_scheduling_utils::transaction_ptr::OwnedTransactionPtr,
     core::{num::NonZeroUsize, time::Duration},
 };
@@ -8,22 +7,14 @@ use {
 const TPU_READABLE_TIMEOUT: Duration = Duration::from_millis(10);
 pub(super) const MAX_TPU_PACKETS_PER_ITERATION: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const TPU_ACCEPTANCE_SLOT_WINDOW: u64 = 20;
-const CHECK_FLAGS: u16 = check_message_flags::AGE_NONCE_CHECKS
-    | check_message_flags::LOAD_FEE_PAYER_BALANCE
-    | check_message_flags::LOAD_ADDRESS_LOOKUP_TABLES
-    | check_message_flags::CALCULATE_SCHEDULING_DETAILS;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub(super) struct TpuTransactionMeta {
-    pub(super) flags: u8,
-    pub(super) src_addr: [u8; 16],
-}
 
 impl Scheduler {
     pub(super) fn handle_tpu_ingress(&mut self) {
         let accept_packets = should_accept_packets(&self.state);
-        if !accept_packets && self.outstanding_check_packets == 0 && self.transactions.len() == 0 {
+        if !accept_packets
+            && self.check_queue.outstanding_packets() == 0
+            && self.transactions.len() == 0
+        {
             let _ = self
                 .tpu_receiver
                 .wait_readable_timeout(TPU_READABLE_TIMEOUT);
@@ -45,28 +36,14 @@ impl Scheduler {
             };
             (transaction, metadata)
         });
-        // Stop dispatching when every possible response has a reserved queue slot.
-        // Still drain the TPU batch below so ingress does not fall behind.
-        let max_batches = if accept_packets {
-            self.check_response_capacity
-                .saturating_sub(self.outstanding_check_batches)
+        let sent_packets = if accept_packets {
+            self.check_queue
+                .dispatch(&self.allocator, &mut transactions)
         } else {
             0
         };
-        let dispatched = dispatch_to_check(
-            &self.allocator,
-            &self.check_sender,
-            CHECK_FLAGS,
-            max_batches,
-            &mut transactions,
-        );
+        // Drain the rest of the TPU batch so ingress does not fall behind.
         transactions.for_each(drop);
-        self.outstanding_check_batches = self
-            .outstanding_check_batches
-            .wrapping_add(dispatched.batches);
-        self.outstanding_check_packets = self
-            .outstanding_check_packets
-            .saturating_add(dispatched.packets);
         self.leader_slot_metrics.received_packets = self
             .leader_slot_metrics
             .received_packets
@@ -74,7 +51,7 @@ impl Scheduler {
         self.leader_slot_metrics.dropped_transactions = self
             .leader_slot_metrics
             .dropped_transactions
-            .saturating_add(messages.len().saturating_sub(dispatched.packets));
+            .saturating_add(messages.len().saturating_sub(sent_packets));
     }
 }
 
@@ -95,7 +72,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            check_batch::{MAX_PACKETS_PER_CHECK_BATCH, RawCheckBatch},
+            check_batch::{CHECK_FLAGS, MAX_PACKETS_PER_CHECK_BATCH, RawCheckBatch},
             tests::{setup, setup_with_capacities},
         },
         agave_scheduler_bindings::{
@@ -159,7 +136,7 @@ mod tests {
             }
             assert_eq!(received, TOTAL.saturating_sub(start).min(limit));
         }
-        assert_eq!(scheduler.outstanding_check_packets, TOTAL);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), TOTAL);
         assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
     }
 
@@ -169,7 +146,7 @@ mod tests {
         enqueue(&scheduler, &mut agave, 3 * MAX_PACKETS_PER_CHECK_BATCH);
 
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_batches, 2);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 2);
         assert_eq!(
             scheduler.leader_slot_metrics.received_packets,
             3 * MAX_PACKETS_PER_CHECK_BATCH
@@ -196,11 +173,11 @@ mod tests {
             })
             .unwrap();
         scheduler.handle_check_worker_responses();
-        assert_eq!(scheduler.outstanding_check_batches, 1);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 1);
 
         enqueue(&scheduler, &mut agave, MAX_PACKETS_PER_CHECK_BATCH);
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_batches, 2);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 2);
         assert_eq!(
             scheduler.leader_slot_metrics.received_packets,
             4 * MAX_PACKETS_PER_CHECK_BATCH
@@ -265,7 +242,7 @@ mod tests {
         scheduler.state = SchedulerState::new();
         enqueue(&scheduler, &mut agave, 3);
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert!(
             agave.check_workers[0]
                 .pack_to_check_worker
@@ -301,7 +278,12 @@ mod tests {
             },
             flags: 0,
         };
-        while scheduler.check_sender.try_write(placeholder).is_ok() {}
+        while scheduler
+            .check_queue
+            .sender()
+            .try_write(placeholder)
+            .is_ok()
+        {}
         for _ in 0..AVAILABLE_BATCH_SLOTS {
             assert_eq!(
                 agave.check_workers[0].pack_to_check_worker.try_read(),
@@ -310,7 +292,10 @@ mod tests {
         }
         enqueue(&scheduler, &mut agave, TOTAL_PACKETS);
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_packets, EXPECTED_SENT_PACKETS);
+        assert_eq!(
+            scheduler.check_queue.outstanding_packets(),
+            EXPECTED_SENT_PACKETS
+        );
         let metrics = &scheduler.leader_slot_metrics;
         assert_eq!(metrics.received_packets, TOTAL_PACKETS);
         assert_eq!(metrics.buffered_transactions, 0);
@@ -343,7 +328,7 @@ mod tests {
             allocations.push(allocation);
         }
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert!(
             agave.check_workers[0]
                 .pack_to_check_worker

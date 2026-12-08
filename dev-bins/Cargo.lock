@@ -110,12 +110,15 @@ dependencies = [
  "signal-hook",
  "slab",
  "solana-clock",
+ "solana-keypair",
  "solana-message",
  "solana-metrics",
  "solana-perf",
  "solana-pubkey 4.4.0",
  "solana-svm-transaction",
+ "thiserror 2.0.21",
  "tikv-jemallocator",
+ "tokio-util 0.7.19",
  "toml 1.1.7+spec-1.1.0",
 ]
 

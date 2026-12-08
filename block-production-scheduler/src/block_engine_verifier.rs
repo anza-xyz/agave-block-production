@@ -247,9 +247,9 @@ impl VerifierMetrics {
 #[cfg(test)]
 mod tests {
     use {
-        super::*, agave_block_engine_client::BlockEngineBundle, solana_perf::test_tx::test_tx,
-        solana_transaction::versioned::VersionedTransaction, std::assert_matches,
-        test_case::test_case,
+        super::*, crate::BlockEngineReceiver, agave_block_engine_client::BlockEngineBundle,
+        solana_perf::test_tx::test_tx, solana_transaction::versioned::VersionedTransaction,
+        std::assert_matches, test_case::test_case,
     };
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -302,7 +302,7 @@ mod tests {
         output_capacity: usize,
     ) -> (
         Producer<BlockEngineMessage>,
-        Consumer<VerifiedMessage>,
+        BlockEngineReceiver,
         Arc<AtomicBool>,
         JoinHandle<()>,
     ) {

@@ -13,6 +13,7 @@ use {
     solana_signature::Signature,
     solana_transaction::versioned::VersionedTransaction,
     std::{os::unix::net::UnixListener, path::Path, sync::Arc, thread},
+    test_case::test_case,
 };
 
 mod scheduling_flows;
@@ -42,6 +43,7 @@ fn config(path: &Path) -> Config {
             max_cost_units_per_batch: 1_000_000,
             target_entry_bytes_per_batch: 4_622,
         },
+        block_engine: None,
     }
 }
 
@@ -203,6 +205,7 @@ pub(super) fn insert_bundle(
 fn config_uses_shared_defaults_and_overrides() {
     let config = Config::from_toml("ipc_path = '/ledger/scheduler_bindings.ipc'").unwrap();
     assert!(config.log_file.is_none());
+    assert!(config.block_engine.is_none());
     let session = SessionConfig::default();
     let scheduler = SchedulerConfig::default();
     assert!(scheduler.filter_keys.is_empty());
@@ -252,6 +255,73 @@ fn config_requires_path_and_rejects_unknown_fields() {
         Config::from_toml("ipc_path = '/ledger/socket'\n[scheduler]\nfilter_keys = ['invalid']")
             .is_err()
     );
+}
+
+#[test_case("", 1024 ; "default channel capacity")]
+#[test_case("channel_capacity = 7", 7 ; "explicit channel capacity")]
+fn config_parses_block_engine(extra: &str, expected_channel_capacity: usize) {
+    let config = Config::from_toml(&format!(
+        r"
+ipc_path = '/ledger/socket'
+[block_engine]
+block_engine_url = 'https://block-engine.example'
+validator_keypair_path = '/keys/identity.json'
+{extra}
+"
+    ))
+    .unwrap();
+    let block_engine = config.block_engine.unwrap();
+    assert_eq!(
+        block_engine.block_engine_url,
+        "https://block-engine.example"
+    );
+    assert_eq!(
+        block_engine.validator_keypair_path,
+        Path::new("/keys/identity.json")
+    );
+    assert_eq!(block_engine.channel_capacity, expected_channel_capacity);
+}
+
+#[test_case("validator_keypair_path = '/keys/identity.json'" ; "missing url")]
+#[test_case("block_engine_url = 'https://block-engine.example'" ; "missing keypair path")]
+#[test_case(
+    "block_engine_url = 'https://block-engine.example'\nvalidator_keypair_path = '/keys/identity.json'\nunknown = 1"
+    ; "unknown field"
+)]
+fn config_rejects_invalid_block_engine(section: &str) {
+    assert!(
+        Config::from_toml(&format!(
+            "ipc_path = '/ledger/socket'\n[block_engine]\n{section}"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn config_rejects_block_engine_client_section() {
+    let source = r"
+ipc_path = '/ledger/socket'
+[block_engine_client]
+block_engine_url = 'https://block-engine.example'
+validator_keypair_path = '/keys/identity.json'
+";
+    assert!(Config::from_toml(source).is_err());
+}
+
+#[test]
+fn config_parses_block_engine_example_in_defaults() {
+    let example: String = include_str!("../default.toml")
+        .lines()
+        .skip_while(|line| *line != "# [block_engine]")
+        .filter_map(|line| line.strip_prefix("# "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert!(
+        !example.is_empty(),
+        "default.toml should document a commented [block_engine] example"
+    );
+    let config = Config::from_toml(&format!("ipc_path = '/ledger/socket'\n{example}")).unwrap();
+    assert!(config.block_engine.is_some());
 }
 
 #[test]
@@ -308,7 +378,7 @@ fn handshake_then_run_until_exit() {
     let mut server = Server::new(&config.ipc_path).unwrap();
     let exit = Arc::new(AtomicBool::new(false));
     let scheduler_exit = exit.clone();
-    let scheduler_thread = thread::spawn(move || run(config, &scheduler_exit));
+    let scheduler_thread = thread::spawn(move || run(config, scheduler_exit));
 
     let session = server.accept();
     exit.store(true, Ordering::Relaxed);

@@ -1,5 +1,8 @@
 #![cfg(feature = "agave-unstable-api")]
 
+mod metrics;
+
+pub use metrics::{BlockEngineClientMetrics, BlockEngineClientMetricsSnapshot};
 use {
     agave_block_engine_proto::{
         auth::{
@@ -13,13 +16,14 @@ use {
         bundle::BundleUuid,
         packet::{Meta as ProtoMeta, Packet},
     },
-    log::{debug, info, warn},
+    log::{info, warn},
     shaq::spsc::Producer,
     solana_keypair::Keypair,
     solana_perf::packet::{BytesPacket, BytesPacketBatch, Meta, PacketFlags},
     solana_signer::Signer,
     std::{
         io,
+        sync::{Arc, atomic::Ordering::Relaxed},
         thread::{self, JoinHandle},
         time::Duration,
     },
@@ -118,6 +122,7 @@ pub struct BlockEngineClient {
     identity: Keypair,
     producer: Producer<BlockEngineMessage>,
     config: BlockEngineClientConfig,
+    metrics: Arc<BlockEngineClientMetrics>,
 }
 
 impl BlockEngineClient {
@@ -126,12 +131,14 @@ impl BlockEngineClient {
         identity: Keypair,
         producer: Producer<BlockEngineMessage>,
         config: BlockEngineClientConfig,
+        metrics: Arc<BlockEngineClientMetrics>,
     ) -> Self {
         Self {
             url,
             identity,
             producer,
             config,
+            metrics,
         }
     }
 
@@ -187,6 +194,7 @@ impl BlockEngineClient {
                 Ok(()) => info!("Block engine {} closed a stream", self.url),
                 Err(err) => warn!("Block engine session with {} failed: {err}", self.url),
             }
+            self.metrics.session_interruptions.fetch_add(1, Relaxed);
             time::sleep(self.config.reconnect_backoff).await;
         }
     }
@@ -215,8 +223,14 @@ impl BlockEngineClient {
         let Some(batch) = response.batch else {
             return;
         };
-        let mut packets = BytesPacketBatch::with_capacity(batch.packets.len());
+        let received = batch.packets.len();
+        let mut packets = BytesPacketBatch::with_capacity(received);
         packets.extend(batch.packets.into_iter().filter_map(packet_from_proto));
+        let metrics = &self.metrics;
+        metrics.received_packets.fetch_add(received, Relaxed);
+        metrics
+            .rejected_packets
+            .fetch_add(received.saturating_sub(packets.len()), Relaxed);
         if packets.is_empty() {
             return;
         }
@@ -226,16 +240,24 @@ impl BlockEngineClient {
             .try_write(BlockEngineMessage::Packets(packets))
             .is_err()
         {
-            debug!("Dropping {len} block engine packets: receiver is full");
+            metrics.dropped_packets.fetch_add(len, Relaxed);
         }
     }
 
     fn forward_bundles(&mut self, response: SubscribeBundlesResponse) {
-        let bundles: Vec<_> = response
-            .bundles
-            .into_iter()
-            .filter_map(|bundle| BlockEngineBundle::try_from(bundle).ok())
-            .collect();
+        let received = response.bundles.len();
+        let mut bundles = Vec::with_capacity(received);
+        bundles.extend(
+            response
+                .bundles
+                .into_iter()
+                .filter_map(|bundle| BlockEngineBundle::try_from(bundle).ok()),
+        );
+        let metrics = &self.metrics;
+        metrics.received_bundles.fetch_add(received, Relaxed);
+        metrics
+            .rejected_bundles
+            .fetch_add(received.saturating_sub(bundles.len()), Relaxed);
         if bundles.is_empty() {
             return;
         }
@@ -245,7 +267,7 @@ impl BlockEngineClient {
             .try_write(BlockEngineMessage::Bundles(bundles))
             .is_err()
         {
-            debug!("Dropping {len} block engine bundles: receiver is full");
+            metrics.dropped_bundles.fetch_add(len, Relaxed);
         }
     }
 }
@@ -374,15 +396,23 @@ mod tests {
     const BACKOFF: Duration = Duration::from_secs(5);
     const HALF_BACKOFF: Duration = Duration::from_millis(2500);
 
-    fn client(capacity: usize) -> (BlockEngineClient, Consumer<BlockEngineMessage>) {
+    fn client(
+        capacity: usize,
+    ) -> (
+        BlockEngineClient,
+        Consumer<BlockEngineMessage>,
+        Arc<BlockEngineClientMetrics>,
+    ) {
         let (producer, receiver) = pair(capacity).unwrap();
+        let metrics = Arc::default();
         let client = BlockEngineClient::new(
             "http://localhost".into(),
             Keypair::new(),
             producer,
             BlockEngineClientConfig::default(),
+            Arc::clone(&metrics),
         );
-        (client, receiver)
+        (client, receiver, metrics)
     }
 
     fn read_packets(receiver: &mut Consumer<BlockEngineMessage>) -> BytesPacketBatch {
@@ -550,7 +580,7 @@ mod tests {
 
     #[test]
     fn forwards_only_valid_packets() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         let mut response = response(2);
         response.batch.as_mut().unwrap().packets.push(Packet {
             data: Bytes::from_static(&[1]),
@@ -558,6 +588,14 @@ mod tests {
         });
         client.forward_packets(response);
         assert_eq!(read_packets(&mut receiver).len(), 2);
+        assert_eq!(
+            metrics.take(),
+            BlockEngineClientMetricsSnapshot {
+                received_packets: 3,
+                rejected_packets: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -573,14 +611,14 @@ mod tests {
 
     #[test]
     fn forwards_packet_batches() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, _) = client(1);
         client.forward_packets(response(2));
         assert_eq!(read_packets(&mut receiver).len(), 2);
     }
 
     #[test]
     fn skips_responses_without_packets() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, _) = client(1);
         client.forward_packets(SubscribePacketsResponse {
             header: None,
             batch: None,
@@ -591,7 +629,7 @@ mod tests {
 
     #[test]
     fn drops_batches_when_receiver_is_full() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         let capacity = receiver.capacity();
         for _ in 0..capacity {
             client.forward_packets(response(1));
@@ -601,6 +639,7 @@ mod tests {
             assert_eq!(read_packets(&mut receiver).len(), 1);
         }
         assert!(receiver.try_read().is_none());
+        assert_eq!(metrics.take().dropped_packets, 2);
     }
 
     fn stream<T>(items: Vec<Result<T, Status>>) -> impl Stream<Item = Result<T, Status>> + Unpin {
@@ -609,7 +648,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_forwards_packets_until_stream_ends() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let result = client
             .consume(stream(vec![Ok(response(1)), Ok(response(2))]), pending())
             .await;
@@ -621,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_stops_at_stream_error() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let mut packets = stream(vec![
             Ok(response(1)),
             Err(Status::internal("stream failed")),
@@ -637,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_forwards_bundles_until_stream_ends() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let bundles = stream(vec![
             Ok(bundles_response(&["first"])),
             Ok(bundles_response(&["second", "third"])),
@@ -657,7 +696,7 @@ mod tests {
 
     #[tokio::test]
     async fn consume_stops_at_bundle_stream_error() {
-        let (mut client, mut receiver) = client(2);
+        let (mut client, mut receiver, _) = client(2);
         let mut bundles = stream(vec![
             Ok(bundles_response(&["first"])),
             Err(Status::internal("stream failed")),
@@ -675,7 +714,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn consume_forwards_from_both_streams() {
-        let (mut client, mut receiver) = client(4);
+        let (mut client, mut receiver, _) = client(4);
         let packets = stream(vec![Ok(response(1)), Ok(response(2))]).chain(pending());
         let bundles = stream(vec![Ok(bundles_response(&["bundle"]))]).chain(pending());
         let result = time::timeout(BACKOFF, client.consume(packets, bundles)).await;
@@ -766,7 +805,7 @@ mod tests {
 
     #[test]
     fn forwards_only_complete_bundles() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         client.forward_bundles(SubscribeBundlesResponse {
             bundles: vec![
                 bundle("complete", vec![valid_packet()]),
@@ -786,11 +825,19 @@ mod tests {
             bundles: vec![bundle("empty", vec![])],
         });
         assert!(receiver.try_read().is_none());
+        assert_eq!(
+            metrics.take(),
+            BlockEngineClientMetricsSnapshot {
+                received_bundles: 3,
+                rejected_bundles: 2,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
     fn drops_bundles_when_receiver_is_full() {
-        let (mut client, mut receiver) = client(1);
+        let (mut client, mut receiver, metrics) = client(1);
         let capacity = receiver.capacity();
         for _ in 0..capacity {
             client.forward_bundles(bundles_response(&["kept"]));
@@ -800,11 +847,13 @@ mod tests {
             assert_eq!(read_bundles(&mut receiver)[0].uuid, "kept");
         }
         assert!(receiver.try_read().is_none());
+        assert_eq!(metrics.take().dropped_bundles, 1);
     }
 
-    fn backoff_client() -> BlockEngineClient {
+    fn backoff_client() -> (BlockEngineClient, Arc<BlockEngineClientMetrics>) {
         let (producer, _receiver) = pair(1).unwrap();
-        BlockEngineClient::new(
+        let metrics = Arc::default();
+        let client = BlockEngineClient::new(
             "http://localhost".into(),
             Keypair::new(),
             producer,
@@ -812,11 +861,15 @@ mod tests {
                 reconnect_backoff: BACKOFF,
                 ..BlockEngineClientConfig::default()
             },
-        )
+            Arc::clone(&metrics),
+        );
+        (client, metrics)
     }
 
-    async fn run_sessions(outcomes: Vec<Result<(), SessionError>>) -> Vec<Duration> {
-        let mut client = backoff_client();
+    async fn run_sessions(
+        outcomes: Vec<Result<(), SessionError>>,
+    ) -> (Vec<Duration>, BlockEngineClientMetricsSnapshot) {
+        let (mut client, metrics) = backoff_client();
         let cancel = CancellationToken::new();
         let start = Instant::now();
         let mut outcomes = VecDeque::from(outcomes);
@@ -832,23 +885,24 @@ mod tests {
                 async move { outcome }
             }))
             .await;
-        started
+        (started, metrics.take())
     }
 
     #[tokio::test(start_paused = true)]
     async fn reconnect_loop_waits_backoff_after_closed_stream_and_errors() {
-        let started = run_sessions(vec![
+        let (started, metrics) = run_sessions(vec![
             Err(SessionError::Status(Status::unavailable("down"))),
             Ok(()),
             Err(SessionError::Status(Status::unavailable("down"))),
         ])
         .await;
         assert_eq!(started, [Duration::ZERO, BACKOFF, Duration::from_secs(10)]);
+        assert_eq!(metrics.session_interruptions, 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancellation_stops_loop_during_backoff() {
-        let mut client = backoff_client();
+        let (mut client, _) = backoff_client();
         let cancel = CancellationToken::new();
         let mut sessions = 0;
         let start = Instant::now();

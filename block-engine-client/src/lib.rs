@@ -131,16 +131,15 @@ impl BlockEngineClient {
         identity: Keypair,
         producer: Producer<BlockEngineMessage>,
         config: BlockEngineClientConfig,
-    ) -> (Self, Arc<BlockEngineClientMetrics>) {
-        let metrics = Arc::new(BlockEngineClientMetrics::default());
-        let client = Self {
+        metrics: Arc<BlockEngineClientMetrics>,
+    ) -> Self {
+        Self {
             url,
             identity,
             producer,
             config,
-            metrics: metrics.clone(),
-        };
-        (client, metrics)
+            metrics,
+        }
     }
 
     /// Runs the client on its own thread until `cancel` is cancelled.
@@ -405,11 +404,13 @@ mod tests {
         Arc<BlockEngineClientMetrics>,
     ) {
         let (producer, receiver) = pair(capacity).unwrap();
-        let (client, metrics) = BlockEngineClient::new(
+        let metrics = Arc::default();
+        let client = BlockEngineClient::new(
             "http://localhost".into(),
             Keypair::new(),
             producer,
             BlockEngineClientConfig::default(),
+            Arc::clone(&metrics),
         );
         (client, receiver, metrics)
     }
@@ -851,7 +852,8 @@ mod tests {
 
     fn backoff_client() -> (BlockEngineClient, Arc<BlockEngineClientMetrics>) {
         let (producer, _receiver) = pair(1).unwrap();
-        BlockEngineClient::new(
+        let metrics = Arc::default();
+        let client = BlockEngineClient::new(
             "http://localhost".into(),
             Keypair::new(),
             producer,
@@ -859,7 +861,9 @@ mod tests {
                 reconnect_backoff: BACKOFF,
                 ..BlockEngineClientConfig::default()
             },
-        )
+            Arc::clone(&metrics),
+        );
+        (client, metrics)
     }
 
     async fn run_sessions(

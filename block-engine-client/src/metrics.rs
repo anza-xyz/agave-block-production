@@ -23,7 +23,7 @@ pub struct BlockEngineClientMetricsSnapshot {
 }
 
 impl BlockEngineClientMetrics {
-    /// Returns the counts since the previous call and resets them.
+    /// Returns a snapshot since the previous `take` call and resets the counts of this [`BlockEngineClientMetrics`]
     pub fn take(&self) -> BlockEngineClientMetricsSnapshot {
         BlockEngineClientMetricsSnapshot {
             session_interruptions: self.session_interruptions.swap(0, Relaxed),

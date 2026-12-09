@@ -23,10 +23,12 @@ pub(crate) fn execute_transaction(
         transaction,
     }: TransactionExecutionRequest,
 ) -> TransactionExecutionResponse {
+    let result = execute(bank_forks, bank_id, slot, &transaction);
     TransactionExecutionResponse {
         bank_id,
         worker_index,
-        result: execute(bank_forks, bank_id, slot, &transaction),
+        transaction,
+        result,
     }
 }
 

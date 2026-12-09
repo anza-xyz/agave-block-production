@@ -65,6 +65,7 @@ pub(crate) struct TransactionExecutionRequest {
 pub(crate) struct TransactionExecutionResponse {
     pub(crate) bank_id: BankId,
     pub(crate) worker_index: usize,
+    pub(crate) transaction: Box<ReplayTransaction>,
     pub(crate) result: Result<(), TransactionExecutionError>,
 }
 

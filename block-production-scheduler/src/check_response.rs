@@ -1,8 +1,8 @@
 use {
     crate::{
         Scheduler,
+        check_batch::{RawCheckBatch, TpuTransactionMeta},
         resolved_transaction::ResolvedTransaction,
-        tpu_ingress::{RawCheckBatch, TpuTransactionMeta},
     },
     agave_scheduler_bindings::{
         CheckWorkerToPackMessage, SharableTransactionRegion, execution_message_flags,
@@ -141,10 +141,6 @@ impl Scheduler {
             let Some(message) = self.check_receiver.try_read() else {
                 break;
             };
-            self.outstanding_check_batches = self
-                .outstanding_check_batches
-                .checked_sub(1)
-                .expect("check response must have an outstanding batch");
             received_packets =
                 received_packets.saturating_add(usize::from(message.batch.num_transactions));
             self.handle_check_worker_response(message);
@@ -156,7 +152,7 @@ impl Scheduler {
         let batch = unsafe {
             RawCheckBatch::from_sharable_transaction_batch_region(&message.batch, &self.allocator)
         };
-        self.outstanding_check_packets = self.outstanding_check_packets.saturating_sub(batch.len());
+        self.check_queue.complete(&batch);
         if message.processed_code != processed_codes::PROCESSED {
             self.leader_slot_metrics.dropped_transactions = self
                 .leader_slot_metrics
@@ -451,9 +447,7 @@ mod tests {
             )
         }
         .unwrap();
-        scheduler.outstanding_check_packets =
-            scheduler.outstanding_check_packets.checked_add(1).unwrap();
-        scheduler.outstanding_check_batches = scheduler.outstanding_check_batches.wrapping_add(1);
+        scheduler.check_queue.track_sent(1);
         CheckWorkerToPackMessage {
             batch: batch.to_sharable_transaction_batch_region(),
             processed_code: if response.is_some() {
@@ -495,7 +489,7 @@ mod tests {
         let message = make_message(&mut scheduler, Some(response));
         scheduler.handle_check_worker_response(message);
 
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert_eq!(scheduler.transactions.len(), 1);
         let id = scheduler.transactions.pop_highest().unwrap();
         let state = scheduler.transactions.get(id).unwrap();
@@ -554,7 +548,7 @@ mod tests {
         let message = make_message(&mut scheduler, Some(response));
         scheduler.handle_check_worker_response(message);
 
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert_eq!(scheduler.transactions.len(), 0);
         assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
         let metrics = &scheduler.leader_slot_metrics;
@@ -575,7 +569,7 @@ mod tests {
             let message = make_message(&mut scheduler, Some(response));
             scheduler.handle_check_worker_response(message);
 
-            assert_eq!(scheduler.outstanding_check_packets, 0);
+            assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
             assert_eq!(scheduler.transactions.len(), 0);
             assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
         }
@@ -589,7 +583,7 @@ mod tests {
         let message = make_message(&mut scheduler, Some(response));
         scheduler.handle_check_worker_response(message);
 
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert_eq!(scheduler.transactions.len(), 1);
         let id = scheduler.transactions.pop_highest().unwrap();
         let state = scheduler.transactions.remove(id).unwrap();
@@ -614,7 +608,7 @@ mod tests {
         let message = make_message(&mut scheduler, Some(response));
         scheduler.handle_check_worker_response(message);
 
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert_eq!(scheduler.transactions.len(), 1);
         assert_eq!(
             scheduler.allocator.outstanding_allocation_bytes(),
@@ -635,7 +629,7 @@ mod tests {
         let message = make_message(&mut scheduler, None);
         scheduler.handle_check_worker_response(message);
 
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert_eq!(scheduler.transactions.len(), 0);
         assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
         assert_eq!(scheduler.leader_slot_metrics.dropped_transactions, 1);
@@ -681,9 +675,9 @@ mod tests {
         }
 
         scheduler.handle_check_worker_responses();
-        assert_eq!(scheduler.outstanding_check_packets, 1);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 1);
         scheduler.handle_check_worker_responses();
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
     }
 }

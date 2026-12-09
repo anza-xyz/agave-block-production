@@ -175,8 +175,8 @@ fn reply_execution(
 
 fn assert_finished(scheduler: &Scheduler, agave: &mut AgaveSession) {
     assert_eq!(scheduler.transactions.len(), 0);
-    assert_eq!(scheduler.outstanding_check_packets, 0);
-    assert_eq!(scheduler.outstanding_check_batches, 0);
+    assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
+    assert_eq!(scheduler.check_queue.outstanding_batches(), 0);
     assert!(scheduler.in_flight.is_empty());
     assert!(scheduler.deferred_execution.is_empty());
     assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
@@ -248,10 +248,10 @@ fn ingress_to_execution_resumes_after_worker_capacity_is_released() {
     let second = enqueue(&mut agave, &[2]);
     let third = enqueue(&mut agave, &[3]);
     scheduler.run_iteration();
-    assert_eq!(scheduler.outstanding_check_packets, 3);
+    assert_eq!(scheduler.check_queue.outstanding_packets(), 3);
     reply_checks(&mut agave);
     scheduler.run_iteration();
-    assert_eq!(scheduler.outstanding_check_packets, 0);
+    assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
     assert_eq!(scheduler.in_flight.worker_load(0).batches, 2);
     let first = receive_execution(&mut agave, 0, 100, &[first]);
     let second = receive_execution(&mut agave, 0, 100, &[second]);

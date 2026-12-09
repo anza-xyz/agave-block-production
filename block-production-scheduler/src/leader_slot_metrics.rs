@@ -49,7 +49,7 @@ impl Scheduler {
             starting_transactions: self
                 .transactions
                 .len()
-                .saturating_add(self.outstanding_check_packets),
+                .saturating_add(self.check_queue.outstanding_packets()),
             ..LeaderSlotMetrics::default()
         };
     }

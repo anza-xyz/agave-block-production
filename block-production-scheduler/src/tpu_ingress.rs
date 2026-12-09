@@ -1,34 +1,20 @@
 use {
-    crate::{Scheduler, progress_tracker::SchedulerState},
-    agave_scheduler_bindings::{PackToCheckWorkerMessage, check_message_flags},
-    agave_scheduling_utils::transaction_ptr::{OwnedTransactionPtr, TransactionPtrBatch},
-    core::{mem::ManuallyDrop, num::NonZeroUsize, time::Duration},
-    rts_alloc::Allocator,
+    crate::{Scheduler, check_batch::TpuTransactionMeta, progress_tracker::SchedulerState},
+    agave_scheduling_utils::transaction_ptr::OwnedTransactionPtr,
+    core::{num::NonZeroUsize, time::Duration},
 };
 
 const TPU_READABLE_TIMEOUT: Duration = Duration::from_millis(10);
 pub(super) const MAX_TPU_PACKETS_PER_ITERATION: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-pub(super) const MAX_PACKETS_PER_CHECK_BATCH: usize = 16;
 const TPU_ACCEPTANCE_SLOT_WINDOW: u64 = 20;
-const CHECK_FLAGS: u16 = check_message_flags::AGE_NONCE_CHECKS
-    | check_message_flags::LOAD_FEE_PAYER_BALANCE
-    | check_message_flags::LOAD_ADDRESS_LOOKUP_TABLES
-    | check_message_flags::CALCULATE_SCHEDULING_DETAILS;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub(super) struct TpuTransactionMeta {
-    pub(super) flags: u8,
-    pub(super) src_addr: [u8; 16],
-}
-
-pub(super) type RawCheckBatch<'a> =
-    TransactionPtrBatch<'a, TpuTransactionMeta, MAX_PACKETS_PER_CHECK_BATCH>;
 
 impl Scheduler {
     pub(super) fn handle_tpu_ingress(&mut self) {
         let accept_packets = should_accept_packets(&self.state);
-        if !accept_packets && self.outstanding_check_packets == 0 && self.transactions.len() == 0 {
+        if !accept_packets
+            && self.check_queue.outstanding_packets() == 0
+            && self.transactions.len() == 0
+        {
             let _ = self
                 .tpu_receiver
                 .wait_readable_timeout(TPU_READABLE_TIMEOUT);
@@ -40,7 +26,6 @@ impl Scheduler {
             return;
         };
 
-        let mut sent_packets = 0usize;
         let mut transactions = messages.iter().map(|message| {
             // SAFETY: Agave transfers exclusive ownership of an initialized transaction allocation.
             let transaction =
@@ -51,27 +36,13 @@ impl Scheduler {
             };
             (transaction, metadata)
         });
-        // Stop dispatching when every possible response has a reserved queue slot.
-        // Still drain the TPU batch below so ingress does not fall behind.
-        'batches: while accept_packets
-            && self.outstanding_check_batches < self.check_response_capacity
-            && transactions.len() != 0
-        {
-            let Some(mut batch) = CheckBatch::allocate(&self.allocator) else {
-                break;
-            };
-            for (transaction, metadata) in transactions.by_ref().take(MAX_PACKETS_PER_CHECK_BATCH) {
-                if !batch.try_push(transaction, metadata) {
-                    break 'batches;
-                }
-            }
-            let Some(count) = batch.try_send(&self.check_sender) else {
-                break;
-            };
-            self.outstanding_check_packets = self.outstanding_check_packets.saturating_add(count);
-            self.outstanding_check_batches = self.outstanding_check_batches.wrapping_add(1);
-            sent_packets = sent_packets.saturating_add(count);
-        }
+        let sent_packets = if accept_packets {
+            self.check_queue
+                .dispatch(&self.allocator, &mut transactions)
+        } else {
+            0
+        };
+        // Drain the rest of the TPU batch so ingress does not fall behind.
         transactions.for_each(drop);
         self.leader_slot_metrics.received_packets = self
             .leader_slot_metrics
@@ -96,65 +67,20 @@ fn should_accept_packets(state: &SchedulerState) -> bool {
     }
 }
 
-/// Owns a batch container and its transactions, freeing both on drop unless sent to a queue.
-struct CheckBatch<'a> {
-    batch: ManuallyDrop<RawCheckBatch<'a>>,
-}
-
-impl<'a> CheckBatch<'a> {
-    fn allocate(allocator: &'a Allocator) -> Option<Self> {
-        RawCheckBatch::allocate(allocator).map(|batch| Self {
-            batch: ManuallyDrop::new(batch),
-        })
-    }
-
-    /// Transfers ownership to the batch, or drops the transaction if full.
-    fn try_push(&mut self, transaction: OwnedTransactionPtr<'a>, meta: TpuTransactionMeta) -> bool {
-        // SAFETY: the transaction owns initialized bytes in this allocator. On success the
-        // batch takes ownership and keeps those bytes alive.
-        if unsafe { self.batch.try_push(transaction.to_region(), meta) }.is_err() {
-            return false;
-        }
-        let _ = transaction.into_inner();
-        true
-    }
-
-    /// Returns the number of packets sent, or drops the batch on failure.
-    ///
-    /// On success, the scheduler must free the batch and transactions only after receiving
-    /// the worker response.
-    fn try_send(self, queue: &shaq::mpmc::Producer<PackToCheckWorkerMessage>) -> Option<usize> {
-        let count = self.batch.len();
-        let message = PackToCheckWorkerMessage {
-            batch: self.batch.to_sharable_transaction_batch_region(),
-            flags: CHECK_FLAGS,
-        };
-        queue.try_write(message).ok()?;
-        core::mem::forget(self);
-        Some(count)
-    }
-}
-
-impl Drop for CheckBatch<'_> {
-    fn drop(&mut self) {
-        // SAFETY: this wrapper owns the container and its transactions. The inner batch is taken
-        // only during drop and is never accessed again.
-        let batch = unsafe { ManuallyDrop::take(&mut self.batch) };
-        // SAFETY: this wrapper exclusively owns the batch and its transaction allocations.
-        unsafe { batch.free_with_transactions() };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::tests::{setup, setup_with_capacities},
+        crate::{
+            check_batch::{CHECK_FLAGS, MAX_PACKETS_PER_CHECK_BATCH, RawCheckBatch},
+            tests::{setup, setup_with_capacities},
+        },
         agave_scheduler_bindings::{
-            CheckResponseRegion, CheckWorkerToPackMessage, SharableTransactionRegion,
-            TpuToPackMessage, processed_codes,
+            CheckResponseRegion, CheckWorkerToPackMessage, PackToCheckWorkerMessage,
+            SharableTransactionRegion, TpuToPackMessage, processed_codes,
         },
         agave_scheduler_handshake::AgaveSession,
+        rts_alloc::Allocator,
         std::time::Instant,
     };
 
@@ -210,7 +136,7 @@ mod tests {
             }
             assert_eq!(received, TOTAL.saturating_sub(start).min(limit));
         }
-        assert_eq!(scheduler.outstanding_check_packets, TOTAL);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), TOTAL);
         assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
     }
 
@@ -220,7 +146,7 @@ mod tests {
         enqueue(&scheduler, &mut agave, 3 * MAX_PACKETS_PER_CHECK_BATCH);
 
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_batches, 2);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 2);
         assert_eq!(
             scheduler.leader_slot_metrics.received_packets,
             3 * MAX_PACKETS_PER_CHECK_BATCH
@@ -247,11 +173,11 @@ mod tests {
             })
             .unwrap();
         scheduler.handle_check_worker_responses();
-        assert_eq!(scheduler.outstanding_check_batches, 1);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 1);
 
         enqueue(&scheduler, &mut agave, MAX_PACKETS_PER_CHECK_BATCH);
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_batches, 2);
+        assert_eq!(scheduler.check_queue.outstanding_batches(), 2);
         assert_eq!(
             scheduler.leader_slot_metrics.received_packets,
             4 * MAX_PACKETS_PER_CHECK_BATCH
@@ -316,7 +242,7 @@ mod tests {
         scheduler.state = SchedulerState::new();
         enqueue(&scheduler, &mut agave, 3);
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert!(
             agave.check_workers[0]
                 .pack_to_check_worker
@@ -352,7 +278,12 @@ mod tests {
             },
             flags: 0,
         };
-        while scheduler.check_sender.try_write(placeholder).is_ok() {}
+        while scheduler
+            .check_queue
+            .sender()
+            .try_write(placeholder)
+            .is_ok()
+        {}
         for _ in 0..AVAILABLE_BATCH_SLOTS {
             assert_eq!(
                 agave.check_workers[0].pack_to_check_worker.try_read(),
@@ -361,7 +292,10 @@ mod tests {
         }
         enqueue(&scheduler, &mut agave, TOTAL_PACKETS);
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_packets, EXPECTED_SENT_PACKETS);
+        assert_eq!(
+            scheduler.check_queue.outstanding_packets(),
+            EXPECTED_SENT_PACKETS
+        );
         let metrics = &scheduler.leader_slot_metrics;
         assert_eq!(metrics.received_packets, TOTAL_PACKETS);
         assert_eq!(metrics.buffered_transactions, 0);
@@ -394,7 +328,7 @@ mod tests {
             allocations.push(allocation);
         }
         scheduler.handle_tpu_ingress();
-        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.check_queue.outstanding_packets(), 0);
         assert!(
             agave.check_workers[0]
                 .pack_to_check_worker

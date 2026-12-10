@@ -22,7 +22,7 @@ impl Scheduler {
         };
         let accept_packets = should_accept_packets(&self.state);
         let metrics = &mut self.leader_slot_metrics;
-        let mut received = 0usize;
+        let mut received = 0;
         while received < MAX_BLOCK_ENGINE_PACKETS_PER_ITERATION.get() {
             // Unlike TPU, keep messages queued while checks are saturated.
             if accept_packets && !self.check_queue.has_capacity() {

@@ -237,6 +237,7 @@ pub fn run_session(
     exit: &AtomicBool,
 ) -> Result<(), ClientHandshakeError> {
     let worker_count = session.workers.len();
+    let block_engine_receiver = None;
     let mut scheduler = Scheduler::new(
         session,
         check_response_capacity,
@@ -246,7 +247,7 @@ pub fn run_session(
         config.max_cost_units_per_worker,
         config.max_cost_units_per_batch,
         config.target_entry_bytes_per_batch,
-        None,
+        block_engine_receiver,
     )?;
 
     info!("Scheduler running with {worker_count} execution workers");

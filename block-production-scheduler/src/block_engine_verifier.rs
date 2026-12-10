@@ -1,7 +1,6 @@
 use {
-    agave_block_engine_client::BlockEngineMessage,
+    agave_block_engine_client::{BlockEngineMessage, BlockEngineMessageReceiver},
     agave_transaction_view::transaction_view::SanitizedTransactionView,
-    shaq::spsc::{Consumer, Producer},
     solana_metrics::datapoint_info,
     solana_perf::{
         packet::{BytesPacket, BytesPacketBatch},
@@ -30,9 +29,12 @@ pub(crate) enum VerifiedMessage {
     Bundle(BytesPacketBatch),
 }
 
+pub(crate) type VerifiedMessageSender = shaq::spsc::Producer<VerifiedMessage>;
+pub(crate) type VerifiedMessageReceiver = shaq::spsc::Consumer<VerifiedMessage>;
+
 pub(crate) fn spawn_verifier(
-    input: Consumer<BlockEngineMessage>,
-    output: Producer<VerifiedMessage>,
+    input: BlockEngineMessageReceiver,
+    output: VerifiedMessageSender,
     exit: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
@@ -41,8 +43,8 @@ pub(crate) fn spawn_verifier(
 }
 
 fn run(
-    mut input: Consumer<BlockEngineMessage>,
-    mut output: Producer<VerifiedMessage>,
+    mut input: BlockEngineMessageReceiver,
+    mut output: VerifiedMessageSender,
     exit: &AtomicBool,
 ) {
     let mut metrics = VerifierMetrics::default();
@@ -57,7 +59,7 @@ fn run(
 
 fn handle_message(
     message: BlockEngineMessage,
-    output: &mut Producer<VerifiedMessage>,
+    output: &mut VerifiedMessageSender,
     metrics: &mut VerifierMetrics,
 ) {
     match message {
@@ -252,8 +254,11 @@ impl VerifierMetrics {
 #[cfg(test)]
 mod tests {
     use {
-        super::*, agave_block_engine_client::BlockEngineBundle, solana_perf::test_tx::test_tx,
-        solana_transaction::versioned::VersionedTransaction, std::assert_matches,
+        super::*,
+        agave_block_engine_client::{BlockEngineBundle, BlockEngineMessageSender},
+        solana_perf::test_tx::test_tx,
+        solana_transaction::versioned::VersionedTransaction,
+        std::assert_matches,
         test_case::test_case,
     };
 
@@ -306,8 +311,8 @@ mod tests {
     fn spawn(
         output_capacity: usize,
     ) -> (
-        Producer<BlockEngineMessage>,
-        Consumer<VerifiedMessage>,
+        BlockEngineMessageSender,
+        VerifiedMessageReceiver,
         Arc<AtomicBool>,
         JoinHandle<()>,
     ) {

@@ -3,7 +3,7 @@
 
 use {
     crate::{
-        block_engine_verifier::VerifiedMessage, check_batch::CheckQueue,
+        block_engine_verifier::VerifiedMessageReceiver, check_batch::CheckQueue,
         check_response::TransactionState, in_flight_tracker::InFlightTracker,
         leader_slot_metrics::LeaderSlotMetrics, progress_tracker::SchedulerState,
         schedule::SchedulerScratch, scheduling_details::SchedulingDetails,
@@ -90,7 +90,7 @@ struct Scheduler {
     max_cost_units_per_worker: u64,
     max_cost_units_per_batch: u64,
     target_entry_bytes_per_batch: u64,
-    block_engine_receiver: Option<shaq::spsc::Consumer<VerifiedMessage>>,
+    block_engine_receiver: Option<VerifiedMessageReceiver>,
 }
 
 impl Scheduler {
@@ -103,7 +103,7 @@ impl Scheduler {
         max_cost_units_per_worker: u64,
         max_cost_units_per_batch: u64,
         target_entry_bytes_per_batch: u64,
-        block_engine_receiver: Option<shaq::spsc::Consumer<VerifiedMessage>>,
+        block_engine_receiver: Option<VerifiedMessageReceiver>,
     ) -> Result<Self, ClientHandshakeError> {
         let ClientSession {
             allocator,

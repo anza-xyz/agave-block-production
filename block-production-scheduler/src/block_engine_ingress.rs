@@ -1,6 +1,8 @@
 use {
     crate::{
-        Scheduler, block_engine_verifier::VerifiedMessage, check_batch::TpuTransactionMeta,
+        Scheduler,
+        block_engine_verifier::{VerifiedMessage, VerifiedMessageSender},
+        check_batch::TpuTransactionMeta,
         tpu_ingress::should_accept_packets,
     },
     agave_scheduling_utils::transaction_ptr::{OwnedTransactionPtr, TransactionPtr},
@@ -92,12 +94,11 @@ mod tests {
         },
         agave_scheduler_handshake::AgaveSession,
         core::ptr::NonNull,
-        shaq::spsc::Producer,
         solana_perf::packet::BytesPacketBatch,
         std::assert_matches,
     };
 
-    fn connect(scheduler: &mut Scheduler) -> Producer<VerifiedMessage> {
+    fn connect(scheduler: &mut Scheduler) -> VerifiedMessageSender {
         let (producer, consumer) = shaq::spsc::pair(64).unwrap();
         scheduler.block_engine_receiver = Some(consumer);
         producer

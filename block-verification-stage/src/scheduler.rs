@@ -18,7 +18,8 @@ use {
         utils::ShutdownOnDrop,
         workers::{
             PerWorkerQueues, VerificationQueue, VerificationWorkers, entry_hash_verification,
-            signature_verification, transaction_check, transaction_execution,
+            signature_verification, transaction_check,
+            transaction_execution::{self, TransactionExecutionContext},
         },
     },
     agave_scheduling_utils::thread_aware_account_locks::{ThreadAwareAccountLocks, ThreadSet},
@@ -109,6 +110,7 @@ impl BlockVerificationScheduler {
         scheduler_config: SchedulerConfig,
         shutdown_signal: Arc<AtomicBool>,
         bank_forks: Arc<RwLock<BankForks>>,
+        transaction_execution_context: TransactionExecutionContext,
     ) -> BlockVerificationStage {
         let (
             entry_hash_verification_queue,
@@ -175,7 +177,13 @@ impl BlockVerificationScheduler {
             workers_shutdown_signal.signal().clone(),
             transaction_execution_request_consumers,
             transaction_execution_response_sender,
-            move |request| transaction_execution::execute_transaction(&bank_forks, request),
+            move |request| {
+                transaction_execution::execute_transaction(
+                    &bank_forks,
+                    &transaction_execution_context,
+                    request,
+                )
+            },
         );
 
         let scheduler = Self::new(
@@ -789,6 +797,7 @@ impl BlockVerificationScheduler {
                 let request = TransactionExecutionRequest {
                     bank_id: block_verification_state.bank_id,
                     slot: block_verification_state.slot,
+                    transaction_index,
                     worker_index,
                     transaction,
                 };

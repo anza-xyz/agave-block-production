@@ -5,7 +5,7 @@ use {
         transfer,
     },
     block_verification_stage::{
-        SchedulerConfig,
+        SchedulerConfig, TransactionExecutionContext,
         messages::{
             BlockVerificationOutcome, BlockVerificationToReplayMessage, VerificationFailureReason,
         },
@@ -23,27 +23,35 @@ use {
         state::{AddressLookupTable, LookupTableMeta},
     },
     solana_clock::Slot,
+    solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_cost_model::cost_tracker::CostTrackerLimits,
     solana_entry::entry::{
         entry_views_for_tests, next_entry, next_entry_mut, next_versioned_entry,
     },
-    solana_keypair::Keypair,
+    solana_keypair::{Keypair, Signature},
     solana_message::{AccountMeta, AddressLookupTableAccount, VersionedMessage, v0, v1},
     solana_pubkey::Pubkey,
+    solana_runtime::{
+        prioritization_fee_cache::PrioritizationFeeCache,
+        transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
+    },
     solana_runtime_transaction::transaction_limits::{DEFAULT_TX_ACCOUNT_LOCKS, MAX_V1_ACCOUNTS},
     solana_signer::Signer,
     solana_system_interface::{instruction as system_instruction, program as system_program},
     solana_system_transaction as system_transaction,
-    solana_transaction::versioned::VersionedTransaction,
+    solana_transaction::{Transaction, versioned::VersionedTransaction},
     solana_transaction_error::TransactionError,
     std::{
         assert_matches,
         borrow::Cow,
+        iter,
         num::NonZeroUsize,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         },
+        thread,
+        time::Duration,
     },
     test_case::test_case,
 };
@@ -57,6 +65,7 @@ fn block_with_no_entries_notifying_that_all_entries_are_submitted_passes_verific
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let session: BlockVerificationSession<Started> =
@@ -87,6 +96,7 @@ fn aborting_block_before_all_entries_submitted_sends_aborted_and_releases_bank_i
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let session: BlockVerificationSession<Started> =
@@ -137,6 +147,7 @@ fn aborting_block_after_it_completed_is_ignored() {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let session: BlockVerificationSession<Started> =
@@ -189,6 +200,7 @@ fn outcomes_of_concurrent_blocks_are_sent_in_completion_order() {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     const FIRST_BANK_ID: BankId = BankId::new(1);
@@ -274,6 +286,7 @@ fn reusing_bank_id_or_slot_in_progress_panics_scheduler(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let _first_session: BlockVerificationSession<Started> = stage
@@ -305,6 +318,7 @@ fn shutdown_stops_scheduler_with_block_in_progress() {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let session: BlockVerificationSession<Started> =
@@ -329,6 +343,7 @@ fn block_with_valid_entries_passes_verification(num_signatures: u8) {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     // More entries than jobs can be in flight, so entries are received in several rounds. Every
@@ -371,6 +386,7 @@ fn transactions_execute_in_block_order_and_are_committed_to_the_bank() {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let recipients: Vec<_> = (0..NUM_TRANSFERS).map(|_| Keypair::new()).collect();
@@ -452,6 +468,7 @@ fn block_with_invalid_entry_fails_verification_before_all_entries_are_submitted(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     const NUM_ENTRIES: usize = 10;
@@ -527,6 +544,7 @@ fn block_with_entry_not_having_exactly_one_hash_fails_verification(num_hashes: u
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let mut entries = test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 2, 1);
@@ -570,6 +588,7 @@ fn block_with_invalid_signature_fails_verification(tampering: Tampering) {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let recipient = Keypair::new();
@@ -633,6 +652,7 @@ fn block_with_wrong_number_of_signatures_or_keys_fails_verification(tampering: C
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let payer = Keypair::new();
@@ -712,6 +732,7 @@ fn block_with_invalid_transaction_message_fails_verification(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let payer = Keypair::new();
@@ -801,6 +822,7 @@ fn block_with_v0_transaction_passes_verification_only_up_to_account_lock_limit(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let message = v0::Message::try_compile(
@@ -855,6 +877,7 @@ fn block_with_transaction_using_missing_address_lookup_table_fails_verification(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     // The recipient is loaded from an address lookup table that does not exist in the bank.
@@ -931,6 +954,7 @@ fn block_with_v1_transaction_passes_verification_only_up_to_max_accounts(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let payer = test_bank.payer();
@@ -985,6 +1009,7 @@ fn block_with_transaction_failing_execution_fails_verification() {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     // The blockhash is not in the bank, so the transaction cannot be committed. Its signature and
@@ -1031,6 +1056,7 @@ fn block_with_transaction_failing_but_committed_passes_verification() {
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let payer = test_bank.payer();
@@ -1110,6 +1136,7 @@ fn block_exceeding_a_cost_limit_fails_verification(
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     // Creating an account with data both costs and allocates account data, so the transaction
@@ -1163,6 +1190,7 @@ fn block_whose_bank_is_not_in_bank_forks_has_bank_not_found_outcome(bank_id: Ban
         TEST_SCHEDULER_CONFIG,
         shutdown_flag.clone(),
         test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
     );
 
     let session: BlockVerificationSession<Started> = stage
@@ -1202,7 +1230,12 @@ fn block_with_an_entry_larger_than_the_request_queues_passes_verification() {
         ..TEST_SCHEDULER_CONFIG
     };
     let test_bank = TestBank::new();
-    let stage = run_scheduler(config, shutdown_flag.clone(), test_bank.bank_forks());
+    let stage = run_scheduler(
+        config,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
 
     let transactions = (0..NUM_TRANSACTIONS)
         .map(|_| test_bank.transfer(&Keypair::new(), 1))
@@ -1230,6 +1263,172 @@ fn block_with_an_entry_larger_than_the_request_queues_passes_verification() {
             verification_status: BlockVerificationOutcome::Verified,
         }
     );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
+fn executed_transactions_are_reported_to_status_sender_and_prioritization_fee_cache() {
+    const NUM_ENTRIES: usize = 3;
+    const TRANSACTIONS_PER_ENTRY: usize = 3;
+    const COMPUTE_UNIT_PRICE: u64 = 1_000;
+    const FEE_CACHE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const NO_ACCOUNT_FILTER: &[Pubkey] = &[];
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let (status_sender, status_receiver) = crossbeam_channel::unbounded();
+    let fee_cache = Arc::new(PrioritizationFeeCache::default());
+    let context = TransactionExecutionContext {
+        transaction_status_sender: Some(TransactionStatusSender {
+            sender: status_sender,
+            dependency_tracker: None,
+        }),
+        prioritization_fee_cache: Some(fee_cache.clone()),
+        ..TransactionExecutionContext::default()
+    };
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        context,
+    );
+
+    let payer = test_bank.payer();
+    let transactions: Vec<_> = (0..NUM_ENTRIES * TRANSACTIONS_PER_ENTRY)
+        .map(|_| {
+            Transaction::new_signed_with_payer(
+                &[
+                    ComputeBudgetInstruction::set_compute_unit_price(COMPUTE_UNIT_PRICE),
+                    system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1),
+                ],
+                Some(&payer.pubkey()),
+                &[payer],
+                test_bank.recent_blockhash(),
+            )
+        })
+        .collect();
+    let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
+    let entries = transactions
+        .chunks(TRANSACTIONS_PER_ENTRY)
+        .map(|chunk| next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, chunk.to_vec()))
+        .collect();
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(&session, entry_views_for_tests(entries));
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::Verified,
+        }
+    );
+
+    let mut reported_indexes_and_signatures: Vec<(usize, Signature)> = status_receiver
+        .try_iter()
+        .flat_map(|message| {
+            let TransactionStatusMessage::Batch((batch, _)) = message else {
+                panic!("expected a batch");
+            };
+            iter::zip(batch.transaction_indexes, batch.transactions)
+        })
+        .map(|(index, transaction)| (index, *transaction.signature()))
+        .collect();
+    reported_indexes_and_signatures.sort_unstable_by_key(|(index, _)| *index);
+    let block_indexes_and_signatures: Vec<(usize, Signature)> = transactions
+        .iter()
+        .map(|transaction| transaction.signatures[0])
+        .enumerate()
+        .collect();
+    assert_eq!(
+        reported_indexes_and_signatures,
+        block_indexes_and_signatures
+    );
+
+    fee_cache.finalize_priority_fee(SLOT, BANK_ID);
+
+    while fee_cache.available_block_count() == 0 {
+        thread::sleep(FEE_CACHE_POLL_INTERVAL);
+    }
+
+    let min_compute_unit_price_per_block = fee_cache.get_prioritization_fees(NO_ACCOUNT_FILTER);
+    assert_eq!(
+        min_compute_unit_price_per_block,
+        vec![(SLOT, COMPUTE_UNIT_PRICE)]
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test_case(0, true; "zero_limit_truncates")]
+#[test_case(10_000, false; "limit_above_log_size_does_not_truncate")]
+fn reported_log_messages_are_truncated_beyond_bytes_limit(
+    log_messages_bytes_limit: usize,
+    expect_truncated: bool,
+) {
+    const LOG_TRUNCATED_MESSAGE: &str = "Log truncated";
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let (status_sender, status_receiver) = crossbeam_channel::unbounded();
+    let context = TransactionExecutionContext {
+        transaction_status_sender: Some(TransactionStatusSender {
+            sender: status_sender,
+            dependency_tracker: None,
+        }),
+        log_messages_bytes_limit: Some(log_messages_bytes_limit),
+        ..TransactionExecutionContext::default()
+    };
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        context,
+    );
+
+    let transaction = test_bank.transfer(&Keypair::new(), 1);
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(
+        &session,
+        entry_views_for_tests(vec![next_entry(
+            &PARENT_BANK_LAST_ENTRY_HASH,
+            NUM_HASHES_PER_ENTRY,
+            vec![transaction],
+        )]),
+    );
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::Verified,
+        }
+    );
+
+    let TransactionStatusMessage::Batch((batch, _)) = status_receiver.try_recv().unwrap() else {
+        panic!("expected a batch");
+    };
+    let [Ok(committed_transaction)] = batch.commit_results.as_slice() else {
+        panic!("expected one committed transaction");
+    };
+    let log_messages = committed_transaction.log_messages.as_ref().unwrap();
+    let is_truncated = log_messages
+        .last()
+        .is_some_and(|message| message == LOG_TRUNCATED_MESSAGE);
+    assert_eq!(is_truncated, expect_truncated);
 
     shutdown_flag.store(true, Ordering::Relaxed);
     assert_matches!(stage.join(), Ok(()));

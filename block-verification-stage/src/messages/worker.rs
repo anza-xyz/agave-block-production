@@ -57,6 +57,7 @@ pub(crate) enum TransactionCheckError {
 pub(crate) struct TransactionExecutionRequest {
     pub(crate) bank_id: BankId,
     pub(crate) slot: Slot,
+    pub(crate) transaction_index: usize,
     pub(crate) worker_index: usize,
     pub(crate) transaction: Box<ReplayTransaction>,
 }

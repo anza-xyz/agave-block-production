@@ -68,7 +68,8 @@ fn copy_to_allocator<'a>(
     packet: &BytesPacket,
 ) -> Option<OwnedTransactionPtr<'a>> {
     let data = packet.data(..)?;
-    let ptr = allocator.allocate(u32::try_from(data.len()).ok()?)?;
+    let size = u32::try_from(data.len()).ok()?;
+    let ptr = allocator.allocate(size)?;
     // SAFETY: the fresh allocation holds `data.len()` bytes, is exclusively ours and does not
     // overlap `data`.
     unsafe {

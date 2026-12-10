@@ -338,7 +338,7 @@ fn block_with_valid_entries_passes_verification(num_signatures: u8) {
         .unwrap();
     submit_entries(
         &session,
-        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 100, 3, num_signatures),
+        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 100, num_signatures),
     );
     let _session: BlockVerificationSession<AllEntriesSubmitted> =
         session.notify_all_entries_submitted().unwrap();
@@ -460,7 +460,7 @@ fn block_with_invalid_entry_fails_verification_before_all_entries_are_submitted(
     const NEXT_SLOT: Slot = SLOT + 1;
 
     let mut entries_submitted_with_failure =
-        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, NUM_ENTRIES, 3, 1);
+        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, NUM_ENTRIES, 1);
     let entries_submitted_after_failure =
         entries_submitted_with_failure.split_off(NUM_ENTRIES_SUBMITTED_BEFORE_FAILURE);
 
@@ -517,6 +517,43 @@ fn block_with_invalid_entry_fails_verification_before_all_entries_are_submitted(
     assert_matches!(stage.join(), Ok(()));
 }
 
+#[test_case(0; "no_hashes")]
+#[test_case(2; "more_than_one")]
+#[test_case(u64::MAX; "too_many_hashes_to_compute")]
+fn block_with_entry_not_having_exactly_one_hash_fails_verification(num_hashes: u64) {
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let test_bank = TestBank::new();
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+    );
+
+    let mut entries = test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 2, 1);
+    entries.last_mut().unwrap().num_hashes = num_hashes;
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(&session, entries);
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::VerificationFailed(
+                VerificationFailureReason::EntryWithInvalidNumberOfHashes
+            ),
+        }
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
 #[derive(Debug)]
 enum Tampering {
     SignedByWrongKeypair,
@@ -551,9 +588,9 @@ fn block_with_invalid_signature_fails_verification(tampering: Tampering) {
     // The entry hashes are valid, as they are computed from the tampered signatures.
     let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
     let entries = vec![
-        next_entry_mut(&mut hash, 3, vec![]),
-        next_entry_mut(&mut hash, 3, vec![transaction]),
-        next_entry_mut(&mut hash, 3, vec![]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![transaction]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![]),
     ];
 
     let session: BlockVerificationSession<Started> = stage
@@ -626,9 +663,9 @@ fn block_with_wrong_number_of_signatures_or_keys_fails_verification(tampering: C
     // The entry hashes are valid, as they are computed from the tampered signatures.
     let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
     let entries = vec![
-        next_entry_mut(&mut hash, 3, vec![]),
-        next_entry_mut(&mut hash, 3, vec![transaction]),
-        next_entry_mut(&mut hash, 3, vec![]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![transaction]),
+        next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, vec![]),
     ];
 
     let session: BlockVerificationSession<Started> = stage
@@ -697,7 +734,7 @@ fn block_with_invalid_transaction_message_fails_verification(
         &session,
         entry_views_for_tests(vec![next_entry(
             &PARENT_BANK_LAST_ENTRY_HASH,
-            3,
+            NUM_HASHES_PER_ENTRY,
             vec![transaction],
         )]),
     );
@@ -791,7 +828,7 @@ fn block_with_v0_transaction_passes_verification_only_up_to_account_lock_limit(
         &session,
         entry_views_for_tests(vec![next_versioned_entry(
             &PARENT_BANK_LAST_ENTRY_HASH,
-            3,
+            NUM_HASHES_PER_ENTRY,
             vec![transaction],
         )]),
     );
@@ -848,7 +885,7 @@ fn block_with_transaction_using_missing_address_lookup_table_fails_verification(
         &session,
         entry_views_for_tests(vec![next_versioned_entry(
             &PARENT_BANK_LAST_ENTRY_HASH,
-            3,
+            NUM_HASHES_PER_ENTRY,
             vec![transaction],
         )]),
     );
@@ -920,7 +957,7 @@ fn block_with_v1_transaction_passes_verification_only_up_to_max_accounts(
         &session,
         entry_views_for_tests(vec![next_versioned_entry(
             &PARENT_BANK_LAST_ENTRY_HASH,
-            3,
+            NUM_HASHES_PER_ENTRY,
             vec![transaction],
         )]),
     );
@@ -1133,7 +1170,7 @@ fn block_whose_bank_is_not_in_bank_forks_has_bank_not_found_outcome(bank_id: Ban
         .unwrap();
     submit_entries(
         &session,
-        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 2, 3, 1),
+        test_bank.entry_views_for_chain(PARENT_BANK_LAST_ENTRY_HASH, 2, 1),
     );
     let _session: BlockVerificationSession<AllEntriesSubmitted> =
         session.notify_all_entries_submitted().unwrap();
@@ -1172,7 +1209,11 @@ fn block_with_an_entry_larger_than_the_request_queues_passes_verification() {
         .collect();
 
     let mut hash = PARENT_BANK_LAST_ENTRY_HASH;
-    let entries = vec![next_entry_mut(&mut hash, 3, transactions)];
+    let entries = vec![next_entry_mut(
+        &mut hash,
+        NUM_HASHES_PER_ENTRY,
+        transactions,
+    )];
 
     let session: BlockVerificationSession<Started> = stage
         .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)

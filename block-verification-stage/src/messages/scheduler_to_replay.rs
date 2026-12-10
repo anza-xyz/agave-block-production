@@ -25,4 +25,5 @@ pub enum VerificationFailureReason {
     InvalidSignature,
     InvalidTransaction(TransactionError),
     TransactionExecutionFailed(TransactionError),
+    EntryWithInvalidNumberOfHashes,
 }

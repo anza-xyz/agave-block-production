@@ -44,7 +44,7 @@ pub const PARENT_BANK_LAST_ENTRY_HASH: Hash = Hash::new_from_array([2; _]);
 pub const BANK_ID: BankId = BankId::new(1);
 pub const SLOT: Slot = 120;
 pub const RECV_TIMEOUT: Duration = Duration::from_secs(5);
-pub const NUM_HASHES_PER_ENTRY: u64 = 3;
+pub const NUM_HASHES_PER_ENTRY: u64 = 1; // alpenglow only allows for 1 hash per entry
 
 /// The lamports [`TestBank::payer`] has in genesis.
 pub const PAYER_LAMPORTS: u64 = 1_000_000_000;
@@ -111,14 +111,12 @@ impl TestBank {
     }
 
     /// Returns a chain of `num_entries` entries following `start_hash`, alternating between ticks
-    /// and entries with a transfer from the payer with `num_signatures` signatures, each
-    /// `num_hashes` after the previous one. Each transfer goes to a new recipient, so no two are
-    /// the same.
+    /// and entries with a transfer from the payer with `num_signatures` signatures. Each transfer
+    /// goes to a new recipient, so no two are the same.
     pub fn entry_views_for_chain(
         &self,
         start_hash: Hash,
         num_entries: usize,
-        num_hashes: u64,
         num_signatures: u8,
     ) -> Vec<EntryView<Bytes>> {
         let mut hash = start_hash;
@@ -129,7 +127,7 @@ impl TestBank {
                 } else {
                     vec![self.transfer(&Keypair::new(), num_signatures)]
                 };
-                next_entry_mut(&mut hash, num_hashes, transactions)
+                next_entry_mut(&mut hash, NUM_HASHES_PER_ENTRY, transactions)
             })
             .collect();
         entry_views_for_tests(entries)

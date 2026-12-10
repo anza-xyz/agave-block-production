@@ -55,6 +55,8 @@ type TransactionExecutionQueues =
 /// The timeout used on waiting for messages before checking for a timeout
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+const ALPENGLOW_HASHES_PER_ENTRY: u64 = 1;
+
 #[derive(thiserror::Error, Debug)]
 pub enum SchedulerExitReason {
     #[error("the block verification response receiver was dropped")]
@@ -430,6 +432,13 @@ impl BlockVerificationScheduler {
         };
 
         if block_verification_state.tracking_state != BlockTrackingState::InProgress {
+            return;
+        }
+
+        if entry_view.num_hashes != ALPENGLOW_HASHES_PER_ENTRY {
+            block_verification_state.tracking_state = BlockTrackingState::Invalidated(
+                VerificationFailureReason::EntryWithInvalidNumberOfHashes,
+            );
             return;
         }
 
@@ -969,7 +978,7 @@ mod tests {
         bytes::Bytes,
         crossbeam_channel::TryRecvError,
         shaq::{mpmc, spsc},
-        solana_entry::entry::{Entry, EntryView, entry_views_for_tests, next_entry},
+        solana_entry::entry::{EntryView, entry_views_for_tests, next_entry},
         solana_keypair::Keypair,
         solana_message::{AccountMeta, Instruction, Message},
         solana_runtime::bank::Bank,
@@ -1200,7 +1209,8 @@ mod tests {
 
     /// The tests choose the verdict of every request, so the entries need not form a valid chain.
     fn arbitrary_entries(num_entries: usize) -> Vec<EntryView<Bytes>> {
-        entry_views_for_tests(vec![Entry::default(); num_entries])
+        let tick = next_entry(&Hash::default(), ALPENGLOW_HASHES_PER_ENTRY, vec![]);
+        entry_views_for_tests(vec![tick; num_entries])
     }
 
     /// Like [`arbitrary_entries`], but every entry has a transaction, so it is not a tick.

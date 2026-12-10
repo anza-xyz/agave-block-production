@@ -91,7 +91,6 @@ pub(super) struct BlockVerificationScheduler {
 
     blocks_in_progress: Vec<BlockVerificationState>,
     max_transactions_scanned_per_dispatch: usize,
-    unschedulable_accounts: UnschedulableAccounts,
 
     entry_hash_verification_workers: VerificationWorkers,
     signature_verification_workers: VerificationWorkers,
@@ -230,7 +229,6 @@ impl BlockVerificationScheduler {
             workers_shutdown_signal,
             blocks_in_progress: Vec::new(),
             max_transactions_scanned_per_dispatch: max_transactions_scanned_per_dispatch.get(),
-            unschedulable_accounts: UnschedulableAccounts::default(),
             buffered_replay_response_messages: VecDeque::new(),
             buffered_signature_verification_requests: VecDeque::new(),
             buffered_transaction_check_requests: VecDeque::new(),
@@ -656,6 +654,11 @@ impl BlockVerificationScheduler {
         block_verification_state
             .account_locks
             .unlock_accounts(transaction_account_locks(&transaction), worker_index);
+        block_verification_state.scan_cursor =
+            block_verification_state.num_transactions_sent_in_order;
+        block_verification_state
+            .cached_unschedulable_accounts
+            .clear();
 
         let progress_tracker = &mut block_verification_state.progress_tracker;
 
@@ -701,24 +704,30 @@ impl BlockVerificationScheduler {
                 continue;
             }
 
-            self.unschedulable_accounts.clear();
             let mut num_transactions_scanned: usize = 0;
-            let transaction_execution_states_not_sent = block_verification_state
+            let num_transactions = block_verification_state.transaction_execution_states.len();
+            let mut transaction_execution_states_not_scanned = block_verification_state
                 .transaction_execution_states
                 .iter_mut()
-                .skip(block_verification_state.num_transactions_sent_in_order);
+                .enumerate()
+                .skip(block_verification_state.scan_cursor);
 
-            for transaction_execution_state in transaction_execution_states_not_sent {
+            let scan_cursor = loop {
+                let Some((transaction_index, transaction_execution_state)) =
+                    transaction_execution_states_not_scanned.next()
+                else {
+                    break num_transactions;
+                };
                 let scan_limit_is_reached =
                     num_transactions_scanned == self.max_transactions_scanned_per_dispatch;
                 if scan_limit_is_reached || workers_with_room.is_empty() {
-                    break;
+                    break transaction_index;
                 }
 
                 let transaction = match &*transaction_execution_state {
                     TransactionExecutionState::Checked(transaction) => transaction,
                     TransactionExecutionState::SentForExecution => continue,
-                    TransactionExecutionState::AwaitingCheck => break,
+                    TransactionExecutionState::AwaitingCheck => break transaction_index,
                 };
                 num_transactions_scanned = num_transactions_scanned
                     .checked_add(1)
@@ -733,8 +742,9 @@ impl BlockVerificationScheduler {
                         })
                         .expect("thread set is non empty")
                 };
-                let conflicts_with_held_back_transaction =
-                    self.unschedulable_accounts.conflicts_with(transaction);
+                let conflicts_with_held_back_transaction = block_verification_state
+                    .cached_unschedulable_accounts
+                    .conflicts_with(transaction);
                 let locked_worker_index = if conflicts_with_held_back_transaction {
                     None
                 } else {
@@ -748,7 +758,9 @@ impl BlockVerificationScheduler {
                         .ok()
                 };
                 let Some(worker_index) = locked_worker_index else {
-                    self.unschedulable_accounts.insert(transaction);
+                    block_verification_state
+                        .cached_unschedulable_accounts
+                        .insert(transaction);
                     continue;
                 };
 
@@ -780,7 +792,8 @@ impl BlockVerificationScheduler {
                 if worker_is_full {
                     workers_with_room.remove(worker_index);
                 }
-            }
+            };
+            block_verification_state.scan_cursor = scan_cursor;
 
             let num_transactions_newly_sent_in_order = block_verification_state
                 .transaction_execution_states
@@ -813,6 +826,8 @@ struct BlockVerificationState {
     progress_tracker: BlockVerificationStatus,
     transaction_execution_states: Vec<TransactionExecutionState>,
     num_transactions_sent_in_order: usize,
+    scan_cursor: usize,
+    cached_unschedulable_accounts: UnschedulableAccounts,
     account_locks: ThreadAwareAccountLocks,
 }
 
@@ -831,6 +846,8 @@ impl BlockVerificationState {
             progress_tracker: BlockVerificationStatus::default(),
             transaction_execution_states: Vec::new(),
             num_transactions_sent_in_order: 0,
+            scan_cursor: 0,
+            cached_unschedulable_accounts: UnschedulableAccounts::default(),
             account_locks: ThreadAwareAccountLocks::new(num_execution_workers),
         }
     }
@@ -987,6 +1004,12 @@ mod tests {
 
     impl ManuallyDrivenScheduler {
         fn new() -> Self {
+            Self::with_max_transactions_scanned_per_dispatch(MAX_TRANSACTIONS_SCANNED_PER_DISPATCH)
+        }
+
+        fn with_max_transactions_scanned_per_dispatch(
+            max_transactions_scanned_per_dispatch: NonZeroUsize,
+        ) -> Self {
             // The handlers are called directly, so nothing is ever received on the replay message
             // channel, and the response senders are not needed.
             let (entry_hash_verification_queue, entry_hash_verification_request_consumer, _) =
@@ -1020,7 +1043,7 @@ mod tests {
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
                 VerificationWorkers::none(),
-                MAX_TRANSACTIONS_SCANNED_PER_DISPATCH,
+                max_transactions_scanned_per_dispatch,
             );
 
             Self {
@@ -1753,5 +1776,39 @@ mod tests {
         let requests_in_flight_per_worker =
             scheduler.transaction_execution_requests_in_flight_per_worker();
         assert_eq!(requests_in_flight_per_worker, [1, 1]);
+    }
+
+    #[test]
+    fn transaction_past_the_scan_limit_is_sent_once_the_scan_resumes() {
+        let mut scheduler = ManuallyDrivenScheduler::with_max_transactions_scanned_per_dispatch(
+            NonZeroUsize::new(1).unwrap(),
+        );
+
+        let writes_a = TransactionAccounts {
+            writes: &[A],
+            reads: &[],
+        };
+        let transactions = vec![
+            transaction_with_accounts(&writes_a),
+            transaction_with_accounts(&writes_a),
+            transaction_with_accounts(&writes_a),
+            transaction_with_accounts(&TransactionAccounts {
+                writes: &[B],
+                reads: &[],
+            }),
+        ];
+
+        scheduler.begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH);
+        scheduler.submit_entries(
+            BANK_ID,
+            entry_views_for_tests(vec![next_entry(&Hash::default(), 1, transactions.clone())]),
+        );
+        for _ in &transactions {
+            scheduler.respond_transaction_check();
+        }
+
+        let requests_in_flight_per_worker =
+            scheduler.transaction_execution_requests_in_flight_per_worker();
+        assert_eq!(requests_in_flight_per_worker, [2, 1]);
     }
 }

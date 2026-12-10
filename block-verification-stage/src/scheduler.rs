@@ -1704,6 +1704,17 @@ mod tests {
         [&[0, 3], &[1]];
         "transaction reading an account a held back one reads is sent"
     )]
+    #[test_case(
+        &[
+            TransactionAccounts { writes: &[A], reads: &[] },
+            TransactionAccounts { writes: &[B], reads: &[] },
+            TransactionAccounts { writes: &[A, B], reads: &[C] },
+            TransactionAccounts { writes: &[C], reads: &[] },
+            TransactionAccounts { writes: &[], reads: &[C] },
+        ],
+        [&[0], &[1]];
+        "transaction reading an account a held back one reads and a later held back one writes is held back"
+    )]
     fn checked_transactions_are_sent_for_execution(
         accounts_per_transaction: &[TransactionAccounts],
         expected_transaction_indices_per_worker: [&[usize]; 2],

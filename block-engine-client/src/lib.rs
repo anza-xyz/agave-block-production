@@ -17,7 +17,6 @@ use {
         packet::{Meta as ProtoMeta, Packet},
     },
     log::{info, warn},
-    shaq::spsc::Producer,
     solana_keypair::Keypair,
     solana_perf::packet::{BytesPacket, BytesPacketBatch, Meta, PacketFlags},
     solana_signer::Signer,
@@ -82,6 +81,9 @@ pub enum BlockEngineMessage {
     Bundles(Vec<BlockEngineBundle>),
 }
 
+pub type BlockEngineMessageSender = shaq::spsc::Producer<BlockEngineMessage>;
+pub type BlockEngineMessageReceiver = shaq::spsc::Consumer<BlockEngineMessage>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEngineBundle {
     pub uuid: String,
@@ -120,7 +122,7 @@ pub enum BundleError {
 pub struct BlockEngineClient {
     url: String,
     identity: Keypair,
-    producer: Producer<BlockEngineMessage>,
+    producer: BlockEngineMessageSender,
     config: BlockEngineClientConfig,
     metrics: Arc<BlockEngineClientMetrics>,
 }
@@ -129,7 +131,7 @@ impl BlockEngineClient {
     pub fn new(
         url: String,
         identity: Keypair,
-        producer: Producer<BlockEngineMessage>,
+        producer: BlockEngineMessageSender,
         config: BlockEngineClientConfig,
         metrics: Arc<BlockEngineClientMetrics>,
     ) -> Self {
@@ -380,7 +382,7 @@ mod tests {
                 Meta as ProtoMeta, PacketBatch as ProtoPacketBatch, PacketFlags as ProtoPacketFlags,
             },
         },
-        shaq::spsc::{Consumer, pair},
+        shaq::spsc::pair,
         solana_perf::packet::bytes::Bytes,
         solana_signature::Signature,
         std::{
@@ -400,7 +402,7 @@ mod tests {
         capacity: usize,
     ) -> (
         BlockEngineClient,
-        Consumer<BlockEngineMessage>,
+        BlockEngineMessageReceiver,
         Arc<BlockEngineClientMetrics>,
     ) {
         let (producer, receiver) = pair(capacity).unwrap();
@@ -415,14 +417,14 @@ mod tests {
         (client, receiver, metrics)
     }
 
-    fn read_packets(receiver: &mut Consumer<BlockEngineMessage>) -> BytesPacketBatch {
+    fn read_packets(receiver: &mut BlockEngineMessageReceiver) -> BytesPacketBatch {
         let BlockEngineMessage::Packets(packets) = receiver.try_read().unwrap() else {
             panic!("expected packets");
         };
         packets
     }
 
-    fn read_bundles(receiver: &mut Consumer<BlockEngineMessage>) -> Vec<BlockEngineBundle> {
+    fn read_bundles(receiver: &mut BlockEngineMessageReceiver) -> Vec<BlockEngineBundle> {
         let BlockEngineMessage::Bundles(bundles) = receiver.try_read().unwrap() else {
             panic!("expected bundles");
         };

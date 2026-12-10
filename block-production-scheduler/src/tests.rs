@@ -83,6 +83,7 @@ pub(super) fn setup_with_capacities(
         simulate_worker_to_pack_capacity: 0,
     })
     .unwrap();
+    let block_engine_receiver = None;
     let mut scheduler = Scheduler::new(
         client,
         check_response_capacity,
@@ -92,6 +93,7 @@ pub(super) fn setup_with_capacities(
         1_000_000,
         1_000_000,
         4_622,
+        block_engine_receiver,
     )
     .unwrap();
     scheduler.state = SchedulerState::LeaderReady {

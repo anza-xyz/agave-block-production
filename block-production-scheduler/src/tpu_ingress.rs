@@ -55,7 +55,7 @@ impl Scheduler {
     }
 }
 
-fn should_accept_packets(state: &SchedulerState) -> bool {
+pub(super) fn should_accept_packets(state: &SchedulerState) -> bool {
     match state {
         SchedulerState::LeaderStarting { .. } | SchedulerState::LeaderReady { .. } => true,
         SchedulerState::NotLeader {

@@ -102,7 +102,7 @@ fn handle_message(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+enum PacketVerificationVerdict {
     Verified,
     ParseFailed,
     SigverifyFailed,
@@ -111,14 +111,16 @@ enum Verdict {
 fn verify_packets(batch: &mut BytesPacketBatch, metrics: &mut VerifierMetrics) {
     metrics.received_packets = metrics.received_packets.saturating_add(batch.len());
     batch.retain(|packet: &BytesPacket| {
-        let verdict = packet.data(..).map_or(Verdict::ParseFailed, verify_packet);
+        let verdict = packet
+            .data(..)
+            .map_or(PacketVerificationVerdict::ParseFailed, verify_packet);
         match verdict {
-            Verdict::Verified => true,
-            Verdict::ParseFailed => {
+            PacketVerificationVerdict::Verified => true,
+            PacketVerificationVerdict::ParseFailed => {
                 metrics.parse_failed_packets = metrics.parse_failed_packets.saturating_add(1);
                 false
             }
-            Verdict::SigverifyFailed => {
+            PacketVerificationVerdict::SigverifyFailed => {
                 metrics.sigverify_failed_packets =
                     metrics.sigverify_failed_packets.saturating_add(1);
                 false
@@ -127,14 +129,14 @@ fn verify_packets(batch: &mut BytesPacketBatch, metrics: &mut VerifierMetrics) {
     });
 }
 
-fn verify_packet(data: &[u8]) -> Verdict {
+fn verify_packet(data: &[u8]) -> PacketVerificationVerdict {
     let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
-        return Verdict::ParseFailed;
+        return PacketVerificationVerdict::ParseFailed;
     };
     if verify_transaction_view_signatures(&view) {
-        Verdict::Verified
+        PacketVerificationVerdict::Verified
     } else {
-        Verdict::SigverifyFailed
+        PacketVerificationVerdict::SigverifyFailed
     }
 }
 
@@ -158,14 +160,17 @@ fn verify_bundle(packets: &BytesPacketBatch) -> BundleVerificationVerdict {
         else {
             return BundleVerificationVerdict::InvalidMember;
         };
-        let signature = view.signatures().first().copied();
-        if signatures[..index].contains(&signature) {
+        let signature = view.signatures().first();
+        if signatures[..index]
+            .iter()
+            .any(|stored| stored.as_ref() == signature)
+        {
             return BundleVerificationVerdict::DuplicateMember;
         }
         if !verify_transaction_view_signatures(&view) {
             return BundleVerificationVerdict::InvalidMember;
         }
-        signatures[index] = signature;
+        signatures[index] = signature.copied();
     }
     BundleVerificationVerdict::Verified
 }
@@ -313,10 +318,10 @@ mod tests {
         (upstream, downstream, exit, verifier)
     }
 
-    #[test_case(valid(), Verdict::Verified; "valid")]
-    #[test_case(bad_signature(), Verdict::SigverifyFailed; "bad_signature")]
-    #[test_case(garbage(), Verdict::ParseFailed; "garbage")]
-    fn verify_packet_verdicts(packet: Vec<u8>, expected: Verdict) {
+    #[test_case(valid(), PacketVerificationVerdict::Verified; "valid")]
+    #[test_case(bad_signature(), PacketVerificationVerdict::SigverifyFailed; "bad_signature")]
+    #[test_case(garbage(), PacketVerificationVerdict::ParseFailed; "garbage")]
+    fn verify_packet_verdicts(packet: Vec<u8>, expected: PacketVerificationVerdict) {
         assert_eq!(verify_packet(&packet), expected);
     }
 

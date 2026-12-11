@@ -16,11 +16,15 @@ agave-transaction-view = { workspace = true }
 ahash = { workspace = true }
 bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
+eager = { workspace = true }
+log = { workspace = true }
 shaq = { workspace = true }
 solana-accounts-db = { workspace = true }
 solana-clock = { workspace = true }
 solana-entry = { workspace = true }
 solana-hash = { workspace = true }
+solana-measure = { workspace = true }
+solana-metrics = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }
 solana-runtime-transaction = { workspace = true }

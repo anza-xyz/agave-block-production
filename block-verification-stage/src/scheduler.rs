@@ -14,6 +14,7 @@ use {
                 WorkerResponse,
             },
         },
+        metrics::BlockVerificationMetrics,
         stage::BlockVerificationStage,
         utils::ShutdownOnDrop,
         workers::{
@@ -355,6 +356,12 @@ impl BlockVerificationScheduler {
             let Some(verification_status) = block_verification_state.release_outcome() else {
                 return true;
             };
+            block_verification_state.metrics.report(
+                block_verification_state.bank_id,
+                block_verification_state.slot,
+                block_verification_state.transaction_execution_states.len(),
+                &verification_status,
+            );
             self.buffered_replay_response_messages
                 .push_back(BlockVerificationToReplayMessage {
                     slot: block_verification_state.slot,
@@ -453,6 +460,8 @@ impl BlockVerificationScheduler {
         }
 
         let entry_verification_data = EntryVerificationData::from(&entry_view);
+        let metrics = &mut block_verification_state.metrics;
+        metrics.num_entries = metrics.num_entries.saturating_add(1);
 
         // Every entry carries its own hash, which the next entry is verified against. So the
         // entries of a block are verified independently of each other.
@@ -572,6 +581,7 @@ impl BlockVerificationScheduler {
         &mut self,
         WorkerResponse {
             bank_id,
+            elapsed,
             response: verified,
         }: WorkerResponse<bool>,
     ) {
@@ -580,6 +590,10 @@ impl BlockVerificationScheduler {
         let block_verification_state = self
             .block_verification_state_mut(bank_id)
             .expect("a block is only released once none of its requests are in flight");
+
+        let metrics = &mut block_verification_state.metrics;
+        metrics.entry_hash_verification_time =
+            metrics.entry_hash_verification_time.saturating_add(elapsed);
 
         let progress_tracker = &mut block_verification_state.progress_tracker;
 
@@ -598,6 +612,7 @@ impl BlockVerificationScheduler {
         &mut self,
         WorkerResponse {
             bank_id,
+            elapsed,
             response: verified,
         }: WorkerResponse<bool>,
     ) {
@@ -606,6 +621,10 @@ impl BlockVerificationScheduler {
         let block_verification_state = self
             .block_verification_state_mut(bank_id)
             .expect("a block is only released once none of its requests are in flight");
+
+        let metrics = &mut block_verification_state.metrics;
+        metrics.signature_verification_time =
+            metrics.signature_verification_time.saturating_add(elapsed);
 
         let progress_tracker = &mut block_verification_state.progress_tracker;
 
@@ -624,6 +643,7 @@ impl BlockVerificationScheduler {
         &mut self,
         WorkerResponse {
             bank_id,
+            elapsed,
             response: result,
         }: WorkerResponse<Result<CheckedTransaction, TransactionCheckError>>,
     ) {
@@ -632,6 +652,9 @@ impl BlockVerificationScheduler {
         let block_verification_state = self
             .block_verification_state_mut(bank_id)
             .expect("a block is only released once none of its requests are in flight");
+
+        let metrics = &mut block_verification_state.metrics;
+        metrics.transaction_check_time = metrics.transaction_check_time.saturating_add(elapsed);
 
         let progress_tracker = &mut block_verification_state.progress_tracker;
 
@@ -672,11 +695,13 @@ impl BlockVerificationScheduler {
         &mut self,
         WorkerResponse {
             bank_id,
+            elapsed,
             response:
                 TransactionExecutionResponse {
                     worker_index,
                     transaction,
                     result,
+                    execute_timings,
                 },
         }: WorkerResponse<TransactionExecutionResponse>,
     ) {
@@ -686,6 +711,11 @@ impl BlockVerificationScheduler {
         let block_verification_state = self
             .block_verification_state_mut(bank_id)
             .expect("a block is only released once none of its requests are in flight");
+
+        let metrics = &mut block_verification_state.metrics;
+        metrics.transaction_execution_time =
+            metrics.transaction_execution_time.saturating_add(elapsed);
+        metrics.execute_timings.accumulate(&execute_timings);
 
         block_verification_state
             .account_locks
@@ -868,6 +898,7 @@ struct BlockVerificationState {
     scan_cursor: usize,
     cached_unschedulable_accounts: UnschedulableAccounts,
     account_locks: ThreadAwareAccountLocks,
+    metrics: BlockVerificationMetrics,
 }
 
 impl BlockVerificationState {
@@ -888,6 +919,7 @@ impl BlockVerificationState {
             scan_cursor: 0,
             cached_unschedulable_accounts: UnschedulableAccounts::default(),
             account_locks: ThreadAwareAccountLocks::new(num_execution_workers),
+            metrics: BlockVerificationMetrics::new(),
         }
     }
 
@@ -1014,6 +1046,7 @@ mod tests {
         solana_message::{AccountMeta, Instruction, Message},
         solana_runtime::bank::Bank,
         solana_signer::Signer,
+        solana_svm_timings::ExecuteTimings,
         solana_svm_transaction::svm_transaction::SVMStaticTransaction,
         solana_system_transaction as system_transaction,
         solana_transaction::{Transaction, TransactionVerificationMode},
@@ -1146,6 +1179,7 @@ mod tests {
             self.scheduler
                 .handle_entry_hash_verification_response(WorkerResponse {
                     bank_id: request.bank_id,
+                    elapsed: Duration::ZERO,
                     response: verified,
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
@@ -1160,6 +1194,7 @@ mod tests {
             self.scheduler
                 .handle_signature_verification_response(WorkerResponse {
                     bank_id: request.bank_id,
+                    elapsed: Duration::ZERO,
                     response: verified,
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
@@ -1185,6 +1220,7 @@ mod tests {
             self.scheduler
                 .handle_transaction_check_response(WorkerResponse {
                     bank_id,
+                    elapsed: Duration::ZERO,
                     response: Ok(CheckedTransaction {
                         replay_transaction: Box::new(transaction),
                         transaction_index: request.transaction_index,
@@ -1206,10 +1242,12 @@ mod tests {
             self.scheduler
                 .handle_transaction_execution_response(WorkerResponse {
                     bank_id,
+                    elapsed: Duration::ZERO,
                     response: TransactionExecutionResponse {
                         worker_index: request.worker_index,
                         transaction: request.transaction,
                         result,
+                        execute_timings: ExecuteTimings::default(),
                     },
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();

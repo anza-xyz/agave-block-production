@@ -40,6 +40,7 @@ pub(crate) fn execute_transaction(
         transaction,
     }: TransactionExecutionRequest,
 ) -> TransactionExecutionResponse {
+    let mut execute_timings = ExecuteTimings::default();
     let result = execute(
         bank_forks,
         context,
@@ -47,11 +48,13 @@ pub(crate) fn execute_transaction(
         slot,
         transaction_index,
         &transaction,
+        &mut execute_timings,
     );
     TransactionExecutionResponse {
         worker_index,
         transaction,
         result,
+        execute_timings,
     }
 }
 
@@ -62,6 +65,7 @@ fn execute(
     slot: Slot,
     transaction_index: usize,
     transaction: &ReplayTransaction,
+    execute_timings: &mut ExecuteTimings,
 ) -> Result<(), TransactionExecutionError> {
     let bank = bank_forks
         .read()
@@ -74,9 +78,6 @@ fn execute(
         batch: bank.prepare_unlocked_batch_from_single_tx(transaction),
         transaction_indexes: vec![transaction_index],
     };
-    // Execution metrics are not collected yet.
-    let mut timings = ExecuteTimings::default();
-
     let costs = execute_batch(
         &batch,
         &bank,
@@ -86,7 +87,7 @@ fn execute(
             replay_bank_id: bank_id,
             replay_slot: slot,
         },
-        &mut timings,
+        execute_timings,
         context.log_messages_bytes_limit,
         context.prioritization_fee_cache.as_deref(),
     )

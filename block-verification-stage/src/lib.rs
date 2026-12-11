@@ -1,3 +1,5 @@
+#![recursion_limit = "2048"]
+
 use {
     solana_runtime::bank_forks::BankForks,
     std::{
@@ -8,6 +10,7 @@ use {
 };
 
 mod config;
+mod metrics;
 mod scheduler;
 pub(crate) mod utils;
 mod workers;

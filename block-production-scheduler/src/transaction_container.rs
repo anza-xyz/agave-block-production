@@ -163,6 +163,11 @@ impl<T> TransactionContainer<T> {
         self.queue.pop_last().map(|id| id.id)
     }
 
+    /// Pops the lowest priority ID while retaining its transaction and capacity reservation.
+    pub(crate) fn pop_lowest(&mut self) -> Option<usize> {
+        self.queue.pop_first().map(|id| id.id)
+    }
+
     /// Requeues a popped transaction with its original priority, arrival order, and ID.
     /// Returns false if the ID is absent or already queued.
     pub(crate) fn requeue(&mut self, id: usize) -> bool {

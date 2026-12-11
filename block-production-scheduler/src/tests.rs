@@ -13,6 +13,7 @@ use {
     solana_signature::Signature,
     solana_transaction::versioned::VersionedTransaction,
     std::{os::unix::net::UnixListener, path::Path, sync::Arc, thread},
+    test_case::test_case,
 };
 
 mod scheduling_flows;
@@ -264,6 +265,128 @@ fn initializes_pacing_once_per_slot() {
         scheduler.pacing_budget(next_start + Duration::from_millis(195), 0),
         100
     );
+}
+
+fn dequeue(scheduler: &mut Scheduler, id: usize) {
+    let priority_id = *scheduler
+        .transactions
+        .iter_by_priority()
+        .find(|entry| entry.id == id)
+        .unwrap();
+    assert!(scheduler.transactions.dequeue(&priority_id));
+}
+
+#[test]
+fn clears_buffer_after_leader_window() {
+    let (mut scheduler, _agave) = setup(2);
+    let baseline_bytes = scheduler.allocator.outstanding_allocation_bytes();
+    let queued = insert(&mut scheduler, 3, 100, &[1]);
+    let deferred = insert(&mut scheduler, 2, 100, &[2]);
+    let in_flight = insert(&mut scheduler, 1, 100, &[3]);
+    dequeue(&mut scheduler, deferred);
+    scheduler.deferred_execution.push(deferred);
+    dequeue(&mut scheduler, in_flight);
+    scheduler
+        .transactions
+        .get_mut(in_flight)
+        .unwrap()
+        .execution_worker = Some(0);
+    scheduler.state = SchedulerState::NotLeader {
+        current_slot: 104,
+        next_leader_slot: 200,
+    };
+
+    scheduler.handle_leader_window_end();
+    assert!(scheduler.transactions.get(queued).is_none());
+    assert!(scheduler.transactions.get(deferred).is_none());
+    assert!(scheduler.transactions.get(in_flight).is_some());
+    assert!(scheduler.deferred_execution.is_empty());
+    assert_eq!(scheduler.leader_slot_metrics.dropped_transactions, 2);
+
+    // A requeue after the window is cleared on the next iteration.
+    scheduler
+        .transactions
+        .get_mut(in_flight)
+        .unwrap()
+        .execution_worker = None;
+    assert!(scheduler.transactions.requeue(in_flight));
+    scheduler.handle_leader_window_end();
+    assert_eq!(scheduler.transactions.len(), 0);
+    assert_eq!(scheduler.leader_slot_metrics.dropped_transactions, 3);
+    assert_eq!(
+        scheduler.allocator.outstanding_allocation_bytes(),
+        baseline_bytes
+    );
+}
+
+#[test]
+fn bounds_clear_per_iteration() {
+    let (mut scheduler, _agave) = setup(2);
+    scheduler.transactions = TransactionContainer::with_capacity(CLEAR_CHUNK.saturating_add(2));
+    let baseline_bytes = scheduler.allocator.outstanding_allocation_bytes();
+    let mut highest = 0;
+    for priority in 1..=CLEAR_CHUNK.saturating_add(1) {
+        highest = insert(&mut scheduler, priority as u64, 100, &[1]);
+    }
+    let deferred = insert(&mut scheduler, 0, 100, &[2]);
+    dequeue(&mut scheduler, deferred);
+    scheduler.deferred_execution.push(deferred);
+    scheduler.state = SchedulerState::NotLeader {
+        current_slot: 104,
+        next_leader_slot: 200,
+    };
+
+    scheduler.handle_leader_window_end();
+    assert_eq!(scheduler.transactions.len(), 2);
+    assert!(scheduler.transactions.get(highest).is_some());
+    assert_eq!(scheduler.deferred_execution, [deferred]);
+    assert_eq!(
+        scheduler.leader_slot_metrics.dropped_transactions,
+        CLEAR_CHUNK
+    );
+
+    scheduler.handle_leader_window_end();
+    assert_eq!(scheduler.transactions.len(), 0);
+    assert!(scheduler.deferred_execution.is_empty());
+    assert_eq!(
+        scheduler.leader_slot_metrics.dropped_transactions,
+        CLEAR_CHUNK.saturating_add(2)
+    );
+    assert_eq!(
+        scheduler.allocator.outstanding_allocation_bytes(),
+        baseline_bytes
+    );
+}
+
+#[test_case(SchedulerState::LeaderStarting { slot: 100 }; "leader starting")]
+#[test_case(
+    SchedulerState::LeaderReady {
+        slot: 100,
+        remaining_cost_units: 0,
+        slot_start: Instant::now(),
+        slot_duration: Duration::from_millis(400),
+    };
+    "leader ready"
+)]
+#[test_case(
+    SchedulerState::NotLeader {
+        current_slot: 100,
+        next_leader_slot: 119,
+    };
+    "next leader slot within acceptance window"
+)]
+fn keeps_buffer_while_accepting_packets(state: SchedulerState) {
+    let (mut scheduler, _agave) = setup(2);
+    insert(&mut scheduler, 2, 100, &[1]);
+    let deferred = insert(&mut scheduler, 1, 100, &[2]);
+    dequeue(&mut scheduler, deferred);
+    scheduler.deferred_execution.push(deferred);
+    scheduler.state = state;
+
+    scheduler.handle_leader_window_end();
+    assert_eq!(scheduler.transactions.len(), 2);
+    assert_eq!(scheduler.deferred_execution, [deferred]);
+    assert_eq!(scheduler.leader_slot_metrics.dropped_transactions, 0);
 }
 
 #[test]

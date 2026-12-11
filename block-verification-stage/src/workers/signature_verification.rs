@@ -1,14 +1,11 @@
-use crate::messages::worker::{SignatureVerificationRequest, SignatureVerificationResponse};
+use crate::messages::worker::SignatureVerificationRequest;
 
 pub(crate) const THREAD_NAME_PREFIX: &str = "solBlkVerSig";
 
 /// Verifies each signature of the transaction against the static account key of its signer.
 pub(crate) fn verify_signatures(
-    SignatureVerificationRequest {
-        bank_id,
-        transaction,
-    }: SignatureVerificationRequest,
-) -> SignatureVerificationResponse {
+    SignatureVerificationRequest { transaction }: SignatureVerificationRequest,
+) -> bool {
     let signatures = transaction.signatures();
     let static_account_keys = transaction.static_account_keys();
     let num_required_signatures = usize::from(transaction.num_required_signatures());
@@ -26,9 +23,7 @@ pub(crate) fn verify_signatures(
     };
 
     // The signatures are only verified once their number is known to be right.
-    let verified = has_a_signature_for_every_signer
+    has_a_signature_for_every_signer
         && every_signer_has_a_static_account_key
-        && every_signer_signed_the_message();
-
-    SignatureVerificationResponse { bank_id, verified }
+        && every_signer_signed_the_message()
 }

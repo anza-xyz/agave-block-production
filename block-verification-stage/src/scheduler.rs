@@ -8,10 +8,10 @@ use {
                 ReplayToBlockVerificationMessage,
             },
             worker::{
-                EntryHashVerificationRequest, EntryHashVerificationResponse,
-                SignatureVerificationRequest, SignatureVerificationResponse, TransactionCheckError,
-                TransactionCheckRequest, TransactionCheckResponse, TransactionExecutionError,
-                TransactionExecutionRequest, TransactionExecutionResponse,
+                CheckedTransaction, EntryHashVerificationRequest, SignatureVerificationRequest,
+                TransactionCheckError, TransactionCheckRequest, TransactionExecutionError,
+                TransactionExecutionRequest, TransactionExecutionResponse, WorkerRequest,
+                WorkerResponse,
             },
         },
         stage::BlockVerificationStage,
@@ -45,11 +45,10 @@ use {
     },
 };
 
-type EntryHashVerificationQueue =
-    VerificationQueue<EntryHashVerificationRequest, EntryHashVerificationResponse>;
-type SignatureVerificationQueue =
-    VerificationQueue<SignatureVerificationRequest, SignatureVerificationResponse>;
-type TransactionCheckQueue = VerificationQueue<TransactionCheckRequest, TransactionCheckResponse>;
+type EntryHashVerificationQueue = VerificationQueue<EntryHashVerificationRequest, bool>;
+type SignatureVerificationQueue = VerificationQueue<SignatureVerificationRequest, bool>;
+type TransactionCheckQueue =
+    VerificationQueue<TransactionCheckRequest, Result<CheckedTransaction, TransactionCheckError>>;
 type TransactionExecutionQueues =
     PerWorkerQueues<TransactionExecutionRequest, TransactionExecutionResponse>;
 
@@ -101,8 +100,8 @@ pub(super) struct BlockVerificationScheduler {
     transaction_execution_workers: VerificationWorkers,
 
     buffered_replay_response_messages: VecDeque<BlockVerificationToReplayMessage>,
-    buffered_signature_verification_requests: VecDeque<SignatureVerificationRequest>,
-    buffered_transaction_check_requests: VecDeque<TransactionCheckRequest>,
+    buffered_signature_verification_requests: VecDeque<WorkerRequest<SignatureVerificationRequest>>,
+    buffered_transaction_check_requests: VecDeque<WorkerRequest<TransactionCheckRequest>>,
 }
 
 impl BlockVerificationScheduler {
@@ -151,7 +150,7 @@ impl BlockVerificationScheduler {
             scheduler_config.num_entry_hash_workers,
             entry_hash_verification_request_consumer,
             entry_hash_verification_response_sender,
-            entry_hash_verification::verify_entry_hash,
+            |_bank_id, request| entry_hash_verification::verify_entry_hash(request),
         );
         let signature_verification_workers = VerificationWorkers::spawn(
             signature_verification::THREAD_NAME_PREFIX,
@@ -159,7 +158,7 @@ impl BlockVerificationScheduler {
             scheduler_config.num_signature_workers,
             signature_verification_request_consumer,
             signature_verification_response_sender,
-            signature_verification::verify_signatures,
+            |_bank_id, request| signature_verification::verify_signatures(request),
         );
         let transaction_check_workers = VerificationWorkers::spawn(
             transaction_check::THREAD_NAME_PREFIX,
@@ -169,7 +168,9 @@ impl BlockVerificationScheduler {
             transaction_check_response_sender,
             {
                 let bank_forks = bank_forks.clone();
-                move |request| transaction_check::check_transaction(&bank_forks, request)
+                move |bank_id, request| {
+                    transaction_check::check_transaction(&bank_forks, bank_id, request)
+                }
             },
         );
         let transaction_execution_workers = VerificationWorkers::spawn_per_consumer(
@@ -177,10 +178,11 @@ impl BlockVerificationScheduler {
             workers_shutdown_signal.signal().clone(),
             transaction_execution_request_consumers,
             transaction_execution_response_sender,
-            move |request| {
+            move |bank_id, request| {
                 transaction_execution::execute_transaction(
                     &bank_forks,
                     &transaction_execution_context,
+                    bank_id,
                     request,
                 )
             },
@@ -465,12 +467,13 @@ impl BlockVerificationScheduler {
             .checked_add(1)
             .expect("the jobs pending of a block are bounded by the request queue size");
 
-        self.entry_hash_verification_queue
-            .send(EntryHashVerificationRequest {
-                bank_id,
+        self.entry_hash_verification_queue.send(WorkerRequest {
+            bank_id,
+            request: EntryHashVerificationRequest {
                 start_hash,
                 entry_verification_data,
-            });
+            },
+        });
 
         progress_tracker.signature_jobs_pending = progress_tracker
             .signature_jobs_pending
@@ -480,12 +483,15 @@ impl BlockVerificationScheduler {
                  transactions of one entry",
             );
 
-        let mut requests = entry_view.transactions.iter().cloned().map(|transaction| {
-            SignatureVerificationRequest {
-                bank_id,
-                transaction,
-            }
-        });
+        let mut requests =
+            entry_view
+                .transactions
+                .iter()
+                .cloned()
+                .map(|transaction| WorkerRequest {
+                    bank_id,
+                    request: SignatureVerificationRequest { transaction },
+                });
 
         for request in requests.by_ref() {
             if let Err(request) = self.signature_verification_queue.try_send(request) {
@@ -518,11 +524,13 @@ impl BlockVerificationScheduler {
             .transactions
             .into_iter()
             .zip(first_transaction_index..)
-            .map(|(transaction, transaction_index)| TransactionCheckRequest {
+            .map(|(transaction, transaction_index)| WorkerRequest {
                 bank_id,
-                slot,
-                transaction_index,
-                transaction,
+                request: TransactionCheckRequest {
+                    slot,
+                    transaction_index,
+                    transaction,
+                },
             });
 
         for request in requests.by_ref() {
@@ -562,7 +570,10 @@ impl BlockVerificationScheduler {
 
     fn handle_entry_hash_verification_response(
         &mut self,
-        EntryHashVerificationResponse { bank_id, verified }: EntryHashVerificationResponse,
+        WorkerResponse {
+            bank_id,
+            response: verified,
+        }: WorkerResponse<bool>,
     ) {
         self.entry_hash_verification_queue.complete_request();
 
@@ -585,7 +596,10 @@ impl BlockVerificationScheduler {
 
     fn handle_signature_verification_response(
         &mut self,
-        SignatureVerificationResponse { bank_id, verified }: SignatureVerificationResponse,
+        WorkerResponse {
+            bank_id,
+            response: verified,
+        }: WorkerResponse<bool>,
     ) {
         self.signature_verification_queue.complete_request();
 
@@ -608,11 +622,10 @@ impl BlockVerificationScheduler {
 
     fn handle_transaction_check_response(
         &mut self,
-        TransactionCheckResponse {
+        WorkerResponse {
             bank_id,
-            transaction_index,
-            result,
-        }: TransactionCheckResponse,
+            response: result,
+        }: WorkerResponse<Result<CheckedTransaction, TransactionCheckError>>,
     ) {
         self.transaction_check_queue.complete_request();
 
@@ -629,14 +642,17 @@ impl BlockVerificationScheduler {
 
         if block_verification_state.tracking_state == BlockTrackingState::InProgress {
             match result {
-                Ok(transaction) => {
+                Ok(CheckedTransaction {
+                    replay_transaction,
+                    transaction_index,
+                }) => {
                     *block_verification_state
                         .transaction_execution_states
                         .get_mut(transaction_index)
                         .expect(
                             "every transaction has an index allocated for it before sending it to \
                              check workers",
-                        ) = TransactionExecutionState::Checked(transaction);
+                        ) = TransactionExecutionState::Checked(replay_transaction);
                 }
                 Err(TransactionCheckError::BankNotFound) => {
                     block_verification_state.tracking_state = BlockTrackingState::BankNotFound;
@@ -654,12 +670,15 @@ impl BlockVerificationScheduler {
 
     fn handle_transaction_execution_response(
         &mut self,
-        TransactionExecutionResponse {
+        WorkerResponse {
             bank_id,
-            worker_index,
-            transaction,
-            result,
-        }: TransactionExecutionResponse,
+            response:
+                TransactionExecutionResponse {
+                    worker_index,
+                    transaction,
+                    result,
+                },
+        }: WorkerResponse<TransactionExecutionResponse>,
     ) {
         self.transaction_execution_queues
             .complete_request(worker_index);
@@ -794,12 +813,14 @@ impl BlockVerificationScheduler {
                     .checked_add(1)
                     .expect("number of transactions executed in flight is bounded");
 
-                let request = TransactionExecutionRequest {
+                let request = WorkerRequest {
                     bank_id: block_verification_state.bank_id,
-                    slot: block_verification_state.slot,
-                    transaction_index,
-                    worker_index,
-                    transaction,
+                    request: TransactionExecutionRequest {
+                        slot: block_verification_state.slot,
+                        transaction_index,
+                        worker_index,
+                        transaction,
+                    },
                 };
                 self.transaction_execution_queues
                     .send(worker_index, request);
@@ -984,9 +1005,10 @@ impl BlockVerificationStatus {
 mod tests {
     use {
         super::*,
+        crate::workers::PerWorkerRequestConsumers,
         bytes::Bytes,
         crossbeam_channel::TryRecvError,
-        shaq::{mpmc, spsc},
+        shaq::mpmc,
         solana_entry::entry::{EntryView, entry_views_for_tests, next_entry},
         solana_keypair::Keypair,
         solana_message::{AccountMeta, Instruction, Message},
@@ -1013,10 +1035,13 @@ mod tests {
     /// Flushes the completed blocks after every handler call, like the event loop.
     struct ManuallyDrivenScheduler {
         scheduler: BlockVerificationScheduler,
-        entry_hash_verification_request_consumer: mpmc::Consumer<EntryHashVerificationRequest>,
-        signature_verification_request_consumer: mpmc::Consumer<SignatureVerificationRequest>,
-        transaction_check_request_consumer: mpmc::Consumer<TransactionCheckRequest>,
-        transaction_execution_request_consumers: Box<[spsc::Consumer<TransactionExecutionRequest>]>,
+        entry_hash_verification_request_consumer:
+            mpmc::Consumer<WorkerRequest<EntryHashVerificationRequest>>,
+        signature_verification_request_consumer:
+            mpmc::Consumer<WorkerRequest<SignatureVerificationRequest>>,
+        transaction_check_request_consumer: mpmc::Consumer<WorkerRequest<TransactionCheckRequest>>,
+        transaction_execution_request_consumers:
+            PerWorkerRequestConsumers<TransactionExecutionRequest>,
         outcome_receiver: Receiver<BlockVerificationToReplayMessage>,
     }
 
@@ -1119,9 +1144,9 @@ mod tests {
                 .try_read()
                 .expect("tests only respond to requests the scheduler sent");
             self.scheduler
-                .handle_entry_hash_verification_response(EntryHashVerificationResponse {
+                .handle_entry_hash_verification_response(WorkerResponse {
                     bank_id: request.bank_id,
-                    verified,
+                    response: verified,
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
@@ -1133,9 +1158,9 @@ mod tests {
                 .try_read()
                 .expect("tests only respond to requests the scheduler sent");
             self.scheduler
-                .handle_signature_verification_response(SignatureVerificationResponse {
+                .handle_signature_verification_response(WorkerResponse {
                     bank_id: request.bank_id,
-                    verified,
+                    response: verified,
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
@@ -1150,15 +1175,20 @@ mod tests {
         }
 
         /// Answers the request as passing the check
-        fn respond_to_transaction_check(&mut self, request: TransactionCheckRequest) {
+        fn respond_to_transaction_check(
+            &mut self,
+            WorkerRequest { bank_id, request }: WorkerRequest<TransactionCheckRequest>,
+        ) {
             let transaction = Bank::default_for_tests()
                 .verify_transaction(request.transaction, TransactionVerificationMode::HashOnly)
                 .expect("the tests only submit transactions that pass the check");
             self.scheduler
-                .handle_transaction_check_response(TransactionCheckResponse {
-                    bank_id: request.bank_id,
-                    transaction_index: request.transaction_index,
-                    result: Ok(Box::new(transaction)),
+                .handle_transaction_check_response(WorkerResponse {
+                    bank_id,
+                    response: Ok(CheckedTransaction {
+                        replay_transaction: Box::new(transaction),
+                        transaction_index: request.transaction_index,
+                    }),
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
@@ -1169,15 +1199,18 @@ mod tests {
             worker_index: usize,
             result: Result<(), TransactionExecutionError>,
         ) {
-            let request = self.transaction_execution_request_consumers[worker_index]
+            let WorkerRequest { bank_id, request } = self.transaction_execution_request_consumers
+                [worker_index]
                 .try_read()
                 .expect("tests only respond to requests the scheduler sent");
             self.scheduler
-                .handle_transaction_execution_response(TransactionExecutionResponse {
-                    bank_id: request.bank_id,
-                    worker_index: request.worker_index,
-                    transaction: request.transaction,
-                    result,
+                .handle_transaction_execution_response(WorkerResponse {
+                    bank_id,
+                    response: TransactionExecutionResponse {
+                        worker_index: request.worker_index,
+                        transaction: request.transaction,
+                        result,
+                    },
                 });
             self.scheduler.try_flush_completed_blocks().unwrap();
         }
@@ -1748,7 +1781,7 @@ mod tests {
         for worker_requests in &mut scheduler.transaction_execution_request_consumers {
             let transaction_indices: Vec<usize> = iter::from_fn(|| worker_requests.try_read())
                 .map(|request| {
-                    let signature = request.transaction.signature();
+                    let signature = request.request.transaction.signature();
                     transactions
                         .iter()
                         .position(|transaction| transaction.signatures.contains(signature))

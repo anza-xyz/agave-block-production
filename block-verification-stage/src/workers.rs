@@ -4,9 +4,13 @@ pub(crate) mod transaction_check;
 pub(crate) mod transaction_execution;
 
 use {
-    crate::join_thread,
+    crate::{
+        join_thread,
+        messages::worker::{WorkerRequest, WorkerResponse},
+    },
     crossbeam_channel::{Receiver, Sender, bounded},
     shaq::{error::WaitError, mpmc, spsc},
+    solana_accounts_db::bank_id::BankId,
     std::{
         fmt::Debug,
         num::NonZeroUsize,
@@ -25,8 +29,8 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// The scheduler's end of the queues to a pool of verification workers, bounding the requests in
 /// flight by the queue size.
 pub(crate) struct VerificationQueue<Request, Response> {
-    request_producer: mpmc::Producer<Request>,
-    response_receiver: Receiver<Response>,
+    request_producer: mpmc::Producer<WorkerRequest<Request>>,
+    response_receiver: Receiver<WorkerResponse<Response>>,
     requests_in_flight: usize,
     queue_size: usize,
 }
@@ -35,7 +39,11 @@ impl<Request: Send + Debug, Response> VerificationQueue<Request, Response> {
     /// Returns the queue along with the workers' ends of it.
     pub(crate) fn new(
         queue_size: NonZeroUsize,
-    ) -> (Self, mpmc::Consumer<Request>, Sender<Response>) {
+    ) -> (
+        Self,
+        mpmc::Consumer<WorkerRequest<Request>>,
+        Sender<WorkerResponse<Response>>,
+    ) {
         let (request_producer, request_consumer) = mpmc::pair(queue_size.get())
             .expect("mpmc shaq channel can be allocated with the config");
         let (response_sender, response_receiver) = bounded(queue_size.get());
@@ -50,7 +58,7 @@ impl<Request: Send + Debug, Response> VerificationQueue<Request, Response> {
         (verification_queue, request_consumer, response_sender)
     }
 
-    pub(crate) fn response_receiver(&self) -> &Receiver<Response> {
+    pub(crate) fn response_receiver(&self) -> &Receiver<WorkerResponse<Response>> {
         &self.response_receiver
     }
 
@@ -62,7 +70,7 @@ impl<Request: Send + Debug, Response> VerificationQueue<Request, Response> {
     /// [`Self::can_send_request`] must always be checked before calling this function,
     /// otherwise this function can panic if there is no capacity on the queue
     /// to send a new request.
-    pub(crate) fn send(&mut self, request: Request) {
+    pub(crate) fn send(&mut self, request: WorkerRequest<Request>) {
         self.request_producer
             .try_write(request)
             .expect("the scheduler only sends requests while the queue has room for one");
@@ -74,7 +82,10 @@ impl<Request: Send + Debug, Response> VerificationQueue<Request, Response> {
     }
 
     /// Sends the request if the pool has capacity for it
-    pub(crate) fn try_send(&mut self, request: Request) -> Result<(), Request> {
+    pub(crate) fn try_send(
+        &mut self,
+        request: WorkerRequest<Request>,
+    ) -> Result<(), WorkerRequest<Request>> {
         if !self.can_send_request() {
             return Err(request);
         }
@@ -99,10 +110,12 @@ impl<Request: Send + Debug, Response> VerificationQueue<Request, Response> {
     }
 }
 
+pub(crate) type PerWorkerRequestConsumers<Request> = Box<[spsc::Consumer<WorkerRequest<Request>>]>;
+
 /// Like [`VerificationQueue`], but with a request queue for each worker.
 pub(crate) struct PerWorkerQueues<Request, Response> {
-    request_producers: Box<[spsc::Producer<Request>]>,
-    response_receiver: Receiver<Response>,
+    request_producers: Box<[spsc::Producer<WorkerRequest<Request>>]>,
+    response_receiver: Receiver<WorkerResponse<Response>>,
     requests_in_flight: Box<[usize]>,
     queue_size: usize,
 }
@@ -112,7 +125,11 @@ impl<Request: Send + Debug, Response> PerWorkerQueues<Request, Response> {
     pub(crate) fn new(
         num_workers: NonZeroUsize,
         queue_size: NonZeroUsize,
-    ) -> (Self, Box<[spsc::Consumer<Request>]>, Sender<Response>) {
+    ) -> (
+        Self,
+        PerWorkerRequestConsumers<Request>,
+        Sender<WorkerResponse<Response>>,
+    ) {
         let (request_producers, request_consumers): (Vec<_>, Vec<_>) = (0..num_workers.get())
             .map(|_| {
                 spsc::pair(queue_size.get())
@@ -142,7 +159,7 @@ impl<Request: Send + Debug, Response> PerWorkerQueues<Request, Response> {
         self.request_producers.len()
     }
 
-    pub(crate) fn response_receiver(&self) -> &Receiver<Response> {
+    pub(crate) fn response_receiver(&self) -> &Receiver<WorkerResponse<Response>> {
         &self.response_receiver
     }
 
@@ -158,7 +175,7 @@ impl<Request: Send + Debug, Response> PerWorkerQueues<Request, Response> {
     /// [`Self::can_send_request`] must always be checked before calling this function,
     /// otherwise this function can panic if there is no capacity on the worker's queue
     /// to send a new request.
-    pub(crate) fn send(&mut self, worker_index: usize, request: Request) {
+    pub(crate) fn send(&mut self, worker_index: usize, request: WorkerRequest<Request>) {
         self.request_producers[worker_index]
             .try_write(request)
             .expect("the scheduler only sends requests while the queue has room for one");
@@ -190,9 +207,9 @@ impl VerificationWorkers {
         thread_name_prefix: &str,
         shutdown_signal: Arc<AtomicBool>,
         num_workers: NonZeroUsize,
-        request_consumer: mpmc::Consumer<Request>,
-        response_sender: Sender<Response>,
-        verify: impl Fn(Request) -> Response + Clone + Send + 'static,
+        request_consumer: mpmc::Consumer<WorkerRequest<Request>>,
+        response_sender: Sender<WorkerResponse<Response>>,
+        verify: impl Fn(BankId, Request) -> Response + Clone + Send + 'static,
     ) -> Self {
         let worker_handles = (0..num_workers.get())
             .map(|index| {
@@ -221,9 +238,9 @@ impl VerificationWorkers {
     pub(crate) fn spawn_per_consumer<Request: Send + 'static, Response: Send + 'static>(
         thread_name_prefix: &str,
         shutdown_signal: Arc<AtomicBool>,
-        request_consumers: Box<[spsc::Consumer<Request>]>,
-        response_sender: Sender<Response>,
-        verify: impl Fn(Request) -> Response + Clone + Send + 'static,
+        request_consumers: PerWorkerRequestConsumers<Request>,
+        response_sender: Sender<WorkerResponse<Response>>,
+        verify: impl Fn(BankId, Request) -> Response + Clone + Send + 'static,
     ) -> Self {
         let worker_handles = request_consumers
             .into_iter()
@@ -265,20 +282,20 @@ impl VerificationWorkers {
 }
 
 fn run_worker<Request, Response>(
-    mut read_request: impl FnMut(Duration) -> Result<Request, WaitError>,
-    response_sender: &Sender<Response>,
+    mut read_request: impl FnMut(Duration) -> Result<WorkerRequest<Request>, WaitError>,
+    response_sender: &Sender<WorkerResponse<Response>>,
     shutdown_signal: &AtomicBool,
-    verify: impl Fn(Request) -> Response,
+    verify: impl Fn(BankId, Request) -> Response,
 ) {
     while !shutdown_signal.load(Ordering::Relaxed) {
-        let verification_request = match read_request(EXIT_POLL_INTERVAL) {
+        let WorkerRequest { bank_id, request } = match read_request(EXIT_POLL_INTERVAL) {
             Ok(request) => request,
             Err(WaitError::Timeout) => continue,
         };
 
-        let verification_response = verify(verification_request);
+        let response = verify(bank_id, request);
 
-        let send_result = response_sender.send(verification_response);
+        let send_result = response_sender.send(WorkerResponse { bank_id, response });
 
         match send_result {
             Ok(()) => {}

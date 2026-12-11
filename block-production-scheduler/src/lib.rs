@@ -6,7 +6,7 @@ use {
         check_response::TransactionState, in_flight_tracker::InFlightTracker,
         leader_slot_metrics::LeaderSlotMetrics, progress_tracker::SchedulerState,
         schedule::SchedulerScratch, scheduling_details::SchedulingDetails,
-        transaction_container::TransactionContainer,
+        tpu_ingress::should_accept_packets, transaction_container::TransactionContainer,
     },
     agave_reserved_account_keys::ReservedAccountKeys,
     agave_scheduler_bindings::{
@@ -30,6 +30,7 @@ use {
 };
 
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW: usize = 1024;
 
 mod check_response;
 mod config;
@@ -146,6 +147,7 @@ impl Scheduler {
         self.handle_execution_worker_responses();
         self.handle_leader_slot_metrics();
         self.handle_slot_change();
+        self.handle_leader_window_end();
         self.handle_check_worker_responses();
         self.handle_tpu_ingress();
         let budget = self.pacing_budget(Instant::now(), self.scheduled_cost);
@@ -184,6 +186,35 @@ impl Scheduler {
             slot_start,
             slot_duration.saturating_sub(self.execution_margin),
         ));
+    }
+
+    fn handle_leader_window_end(&mut self) {
+        if should_accept_packets(&self.state) {
+            return;
+        }
+        for _ in 0..TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW {
+            let Some(id) = self
+                .transactions
+                .pop_highest()
+                .or_else(|| self.deferred_execution.pop())
+            else {
+                break;
+            };
+            let transaction = self
+                .transactions
+                .remove(id)
+                .expect("queued and deferred IDs stay in the container");
+            assert!(
+                transaction.execution_worker.is_none(),
+                "queued and deferred transactions are not held by a worker"
+            );
+            // SAFETY: no worker holds a queued or deferred transaction.
+            unsafe { transaction.transaction.free(&self.allocator) };
+            self.leader_slot_metrics.dropped_transactions = self
+                .leader_slot_metrics
+                .dropped_transactions
+                .saturating_add(1);
+        }
     }
 
     fn pacing_budget(&self, now: Instant, consumed_cost: u64) -> u64 {

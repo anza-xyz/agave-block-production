@@ -2,7 +2,7 @@ use {
     crate::{
         Scheduler,
         resolved_transaction::ResolvedTransaction,
-        tpu_ingress::{RawCheckBatch, TpuTransactionMeta},
+        tpu_ingress::{RawCheckBatch, TpuTransactionMeta, should_accept_packets},
     },
     agave_scheduler_bindings::{
         CheckWorkerToPackMessage, processed_codes,
@@ -77,6 +77,7 @@ impl Scheduler {
         let responses = unsafe {
             CheckResponsesPtr::from_transaction_response_region(&message.responses, &self.allocator)
         };
+        let accept_packets = should_accept_packets(&self.state);
         let mut buffered = 0usize;
         let mut dropped = batch.len();
         for ((transaction, metadata), response) in batch.iter().zip(responses.iter()) {
@@ -86,7 +87,7 @@ impl Scheduler {
                 .then_some(response.resolved_pubkeys);
             // SAFETY: performed resolution returns exclusive ownership of any pubkey allocation.
             let pubkeys = unsafe { OwnedPubkeysPtr::from_region(region, &self.allocator) };
-            if !response_is_valid(response) {
+            if !accept_packets || !response_is_valid(response) {
                 continue;
             }
             if !has_sufficient_fee_payer_balance(
@@ -222,7 +223,10 @@ fn calculate_priority(response: &CheckResponse) -> u64 {
 mod tests {
     use {
         super::*,
-        crate::{tests::setup, transaction_container::TransactionContainer},
+        crate::{
+            progress_tracker::SchedulerState, tests::setup,
+            transaction_container::TransactionContainer,
+        },
         agave_scheduler_bindings::{
             CheckResponseRegion, SharablePubkeys, SharableTransactionRegion,
         },
@@ -381,6 +385,23 @@ mod tests {
             assert_eq!(scheduler.leader_slot_metrics.dropped_transactions, 1);
             assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn drops_responses_outside_acceptance_window() {
+        let (mut scheduler, _agave) = setup(2);
+        scheduler.state = SchedulerState::NotLeader {
+            current_slot: 104,
+            next_leader_slot: 200,
+        };
+        let response = make_response(&scheduler.allocator);
+        let message = make_message(&mut scheduler, Some(response));
+        scheduler.handle_check_worker_response(message);
+
+        assert_eq!(scheduler.outstanding_check_packets, 0);
+        assert_eq!(scheduler.transactions.len(), 0);
+        assert_eq!(scheduler.leader_slot_metrics.dropped_transactions, 1);
+        assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
     }
 
     #[test]

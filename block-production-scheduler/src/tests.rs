@@ -320,6 +320,48 @@ fn clears_buffer_after_leader_window() {
     );
 }
 
+#[test]
+fn bounds_clear_per_iteration() {
+    let check_capacity = 2;
+    let (mut scheduler, _agave) = setup(check_capacity);
+    scheduler.transactions = TransactionContainer::with_capacity(
+        TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW.saturating_add(2),
+    );
+    let baseline_bytes = scheduler.allocator.outstanding_allocation_bytes();
+    let mut highest = 0;
+    for priority in 1..=TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW.saturating_add(1) {
+        highest = insert(&mut scheduler, priority as u64, 100, &[1]);
+    }
+    let deferred = insert(&mut scheduler, 0, 100, &[2]);
+    dequeue(&mut scheduler, deferred);
+    scheduler.deferred_execution.push(deferred);
+    scheduler.state = SchedulerState::NotLeader {
+        current_slot: 104,
+        next_leader_slot: 200,
+    };
+
+    scheduler.handle_leader_window_end();
+    assert_eq!(scheduler.transactions.len(), 2);
+    assert!(scheduler.transactions.get(highest).is_some());
+    assert_eq!(scheduler.deferred_execution, [deferred]);
+    assert_eq!(
+        scheduler.leader_slot_metrics.dropped_transactions,
+        TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW
+    );
+
+    scheduler.handle_leader_window_end();
+    assert_eq!(scheduler.transactions.len(), 0);
+    assert!(scheduler.deferred_execution.is_empty());
+    assert_eq!(
+        scheduler.leader_slot_metrics.dropped_transactions,
+        TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW.saturating_add(2)
+    );
+    assert_eq!(
+        scheduler.allocator.outstanding_allocation_bytes(),
+        baseline_bytes
+    );
+}
+
 #[test_case(SchedulerState::LeaderStarting { slot: 100 }; "leader starting")]
 #[test_case(
     SchedulerState::LeaderReady {

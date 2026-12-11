@@ -328,9 +328,9 @@ fn bounds_clear_per_iteration() {
         TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW.saturating_add(2),
     );
     let baseline_bytes = scheduler.allocator.outstanding_allocation_bytes();
-    let mut highest = 0;
-    for priority in 1..=TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW.saturating_add(1) {
-        highest = insert(&mut scheduler, priority as u64, 100, &[1]);
+    let lowest = insert(&mut scheduler, 1, 100, &[1]);
+    for priority in 2..=TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW.saturating_add(1) {
+        insert(&mut scheduler, priority as u64, 100, &[1]);
     }
     let deferred = insert(&mut scheduler, 0, 100, &[2]);
     dequeue(&mut scheduler, deferred);
@@ -342,7 +342,7 @@ fn bounds_clear_per_iteration() {
 
     scheduler.handle_leader_window_end();
     assert_eq!(scheduler.transactions.len(), 2);
-    assert!(scheduler.transactions.get(highest).is_some());
+    assert!(scheduler.transactions.get(lowest).is_some());
     assert_eq!(scheduler.deferred_execution, [deferred]);
     assert_eq!(
         scheduler.leader_slot_metrics.dropped_transactions,

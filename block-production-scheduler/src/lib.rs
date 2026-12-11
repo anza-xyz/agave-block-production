@@ -188,9 +188,6 @@ impl Scheduler {
         ));
     }
 
-    /// Drops up to `TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW` queued, lowest
-    /// priority first, then deferred transactions once ingress stops accepting packets.
-    /// In-flight transactions stay until their responses are handled.
     fn handle_leader_window_end(&mut self) {
         if should_accept_packets(&self.state) {
             return;
@@ -198,7 +195,7 @@ impl Scheduler {
         for _ in 0..TRANSACTIONS_CLEARED_PER_ITERATION_OUTSIDE_LEADER_WINDOW {
             let Some(id) = self
                 .transactions
-                .pop_lowest()
+                .pop_highest()
                 .or_else(|| self.deferred_execution.pop())
             else {
                 break;

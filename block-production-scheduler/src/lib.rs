@@ -187,8 +187,6 @@ impl Scheduler {
         ));
     }
 
-    /// Drops all queued and deferred transactions once ingress stops accepting packets.
-    /// In-flight transactions stay until their responses are handled.
     fn handle_leader_window_end(&mut self) {
         if should_accept_packets(&self.state) {
             return;
@@ -202,6 +200,10 @@ impl Scheduler {
                 .transactions
                 .remove(id)
                 .expect("queued and deferred IDs stay in the container");
+            assert!(
+                transaction.execution_worker.is_none(),
+                "queued and deferred transactions are not held by a worker"
+            );
             // SAFETY: no worker holds a queued or deferred transaction.
             unsafe { transaction.transaction.free(&self.allocator) };
             self.leader_slot_metrics.dropped_transactions = self

@@ -30,7 +30,6 @@ use {
 };
 
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const CLEAR_CHUNK: usize = 1024;
 
 mod check_response;
 mod config;
@@ -188,33 +187,28 @@ impl Scheduler {
         ));
     }
 
-    /// Drops up to `CLEAR_CHUNK` queued, then deferred, transactions per iteration once ingress
-    /// stops accepting packets. In-flight transactions stay until their responses are handled.
+    /// Drops all queued and deferred transactions once ingress stops accepting packets.
+    /// In-flight transactions stay until their responses are handled.
     fn handle_leader_window_end(&mut self) {
         if should_accept_packets(&self.state) {
             return;
         }
-        let mut cleared = 0;
-        while cleared < CLEAR_CHUNK {
-            let Some(id) = self
-                .transactions
-                .pop_lowest()
-                .or_else(|| self.deferred_execution.pop())
-            else {
-                break;
-            };
+        while let Some(id) = self
+            .transactions
+            .pop_highest()
+            .or_else(|| self.deferred_execution.pop())
+        {
             let transaction = self
                 .transactions
                 .remove(id)
                 .expect("queued and deferred IDs stay in the container");
             // SAFETY: no worker holds a queued or deferred transaction.
             unsafe { transaction.transaction.free(&self.allocator) };
-            cleared = cleared.saturating_add(1);
+            self.leader_slot_metrics.dropped_transactions = self
+                .leader_slot_metrics
+                .dropped_transactions
+                .saturating_add(1);
         }
-        self.leader_slot_metrics.dropped_transactions = self
-            .leader_slot_metrics
-            .dropped_transactions
-            .saturating_add(cleared);
     }
 
     fn pacing_budget(&self, now: Instant, consumed_cost: u64) -> u64 {

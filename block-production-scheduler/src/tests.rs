@@ -329,11 +329,12 @@ fn bounds_clear_per_iteration() {
         .saturating_add(remaining_after_first_clear);
     scheduler.transactions = TransactionContainer::with_capacity(total);
     let baseline_bytes = scheduler.allocator.outstanding_allocation_bytes();
-    let lowest = insert(&mut scheduler, 1, 100, &[1]);
-    for priority in 2..total {
-        insert(&mut scheduler, priority as u64, 100, &[1]);
+    let lowest_priority = 1;
+    let lowest = insert(&mut scheduler, lowest_priority, 100, &[1]);
+    for priority in lowest_priority.saturating_add(1)..total as u64 {
+        insert(&mut scheduler, priority, 100, &[1]);
     }
-    let deferred = insert(&mut scheduler, 0, 100, &[2]);
+    let deferred = insert(&mut scheduler, lowest_priority, 100, &[2]);
     dequeue(&mut scheduler, deferred);
     scheduler.deferred_execution.push(deferred);
     scheduler.state = SchedulerState::NotLeader {

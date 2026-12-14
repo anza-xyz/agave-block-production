@@ -11,6 +11,7 @@ use {
     crossbeam_channel::{Receiver, Sender, bounded},
     shaq::{error::WaitError, mpmc, spsc},
     solana_accounts_db::bank_id::BankId,
+    solana_measure::meas_dur,
     std::{
         fmt::Debug,
         num::NonZeroUsize,
@@ -293,9 +294,13 @@ fn run_worker<Request, Response>(
             Err(WaitError::Timeout) => continue,
         };
 
-        let response = verify(bank_id, request);
+        let (response, elapsed) = meas_dur!(verify(bank_id, request));
 
-        let send_result = response_sender.send(WorkerResponse { bank_id, response });
+        let send_result = response_sender.send(WorkerResponse {
+            bank_id,
+            elapsed,
+            response,
+        });
 
         match send_result {
             Ok(()) => {}

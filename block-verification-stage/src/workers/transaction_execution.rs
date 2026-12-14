@@ -36,6 +36,7 @@ pub(crate) fn execute_transaction(
         transaction,
     }: TransactionExecutionRequest,
 ) -> TransactionExecutionResponse {
+    let mut execute_timings = ExecuteTimings::default();
     let result = execute(
         bank_forks,
         context,
@@ -43,11 +44,13 @@ pub(crate) fn execute_transaction(
         slot,
         transaction_index,
         &transaction,
+        &mut execute_timings,
     );
     TransactionExecutionResponse {
         worker_index,
         transaction,
         result,
+        execute_timings,
     }
 }
 
@@ -58,6 +61,7 @@ fn execute(
     slot: Slot,
     transaction_index: usize,
     transaction: &ReplayTransaction,
+    execute_timings: &mut ExecuteTimings,
 ) -> Result<(), TransactionExecutionError> {
     let bank = bank_forks
         .read()
@@ -66,15 +70,12 @@ fn execute(
         .filter(|bank| bank.bank_id() == bank_id)
         .ok_or(TransactionExecutionError::BankNotFound)?;
 
-    // Execution metrics are not collected yet.
-    let mut timings = ExecuteTimings::default();
-
     let cost = solana_runtime::transaction_execution::execute_transaction(
         transaction,
         transaction_index,
         &bank,
         context.transaction_status_sender.as_ref(),
-        &mut timings,
+        execute_timings,
         context.log_messages_bytes_limit,
         context.prioritization_fee_cache.as_deref(),
     )

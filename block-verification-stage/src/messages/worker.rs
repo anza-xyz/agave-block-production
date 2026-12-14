@@ -3,7 +3,8 @@ use {
     solana_accounts_db::bank_id::BankId, solana_clock::Slot,
     solana_entry::entry::EntryVerificationData, solana_hash::Hash,
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_transaction_error::TransactionError,
+    solana_svm_timings::ExecuteTimings, solana_transaction_error::TransactionError,
+    std::time::Duration,
 };
 
 #[derive(Debug)]
@@ -15,6 +16,7 @@ pub(crate) struct WorkerRequest<Request> {
 #[derive(Debug)]
 pub(crate) struct WorkerResponse<Response> {
     pub(crate) bank_id: BankId,
+    pub(crate) elapsed: Duration,
     pub(crate) response: Response,
 }
 
@@ -62,6 +64,7 @@ pub(crate) struct TransactionExecutionResponse {
     pub(crate) worker_index: usize,
     pub(crate) transaction: Box<ReplayTransaction>,
     pub(crate) result: Result<(), TransactionExecutionError>,
+    pub(crate) execute_timings: ExecuteTimings,
 }
 
 #[derive(Debug)]

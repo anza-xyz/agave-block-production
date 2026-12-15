@@ -967,6 +967,101 @@ fn block_with_transaction_using_missing_address_lookup_table_fails_verification(
     assert_matches!(stage.join(), Ok(()));
 }
 
+#[derive(Debug)]
+enum DuplicateAccountKeySource {
+    StaticAccountKeys,
+    AddressLookupTable,
+}
+
+#[test_case(DuplicateAccountKeySource::StaticAccountKeys; "static_account_keys")]
+#[test_case(DuplicateAccountKeySource::AddressLookupTable; "address_lookup_table")]
+fn block_with_v0_transaction_loading_an_account_twice_fails_verification(
+    duplicate_source: DuplicateAccountKeySource,
+) {
+    let test_bank = TestBank::new();
+    let payer = test_bank.payer();
+    let address_lookup_table_key = Keypair::new().pubkey();
+    let payer_index_in_lookup_table = 0;
+    let table_data = AddressLookupTable {
+        meta: LookupTableMeta::default(),
+        addresses: Cow::Owned(vec![payer.pubkey()]),
+    }
+    .serialize_for_tests()
+    .unwrap();
+    test_bank.bank().store_account(
+        &address_lookup_table_key,
+        &AccountSharedData::new_with_data(1, table_data, &address_lookup_table_program::id()),
+    );
+
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        test_bank.bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let mut message = v0::Message::try_compile(
+        &payer.pubkey(),
+        &[system_instruction::transfer(
+            &payer.pubkey(),
+            &Keypair::new().pubkey(),
+            1,
+        )],
+        &[],
+        test_bank.recent_blockhash(),
+    )
+    .unwrap();
+    match duplicate_source {
+        DuplicateAccountKeySource::StaticAccountKeys => {
+            message.account_keys.push(payer.pubkey());
+            message.header.num_readonly_unsigned_accounts = message
+                .header
+                .num_readonly_unsigned_accounts
+                .saturating_add(1);
+        }
+        DuplicateAccountKeySource::AddressLookupTable => {
+            message
+                .address_table_lookups
+                .push(v0::MessageAddressTableLookup {
+                    account_key: address_lookup_table_key,
+                    writable_indexes: vec![],
+                    readonly_indexes: vec![payer_index_in_lookup_table],
+                });
+        }
+    }
+    let transaction =
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[payer]).unwrap();
+
+    let session: BlockVerificationSession<Started> = stage
+        .begin_block(BANK_ID, SLOT, PARENT_BANK_LAST_ENTRY_HASH)
+        .unwrap();
+    submit_entries(
+        &session,
+        entry_views_for_tests(vec![next_versioned_entry(
+            &PARENT_BANK_LAST_ENTRY_HASH,
+            NUM_HASHES_PER_ENTRY,
+            vec![transaction],
+        )]),
+    );
+    let _session: BlockVerificationSession<AllEntriesSubmitted> =
+        session.notify_all_entries_submitted().unwrap();
+
+    assert_eq!(
+        recv_outcome(&stage),
+        BlockVerificationToReplayMessage {
+            slot: SLOT,
+            bank_id: BANK_ID,
+            verification_status: BlockVerificationOutcome::VerificationFailed(
+                VerificationFailureReason::InvalidTransaction(TransactionError::AccountLoadedTwice)
+            ),
+        }
+    );
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
 #[test_case(
     DEFAULT_TX_ACCOUNT_LOCKS + 1,
     BlockVerificationOutcome::Verified;

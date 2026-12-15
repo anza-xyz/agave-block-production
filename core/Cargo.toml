@@ -70,6 +70,7 @@ arc-swap = { workspace = true }
 arrayvec = { workspace = true }
 bincode = { workspace = true }
 bitvec = { workspace = true }
+block-verification-stage = { path = "../block-verification-stage" }
 bytes = { workspace = true }
 chrono = { workspace = true, features = ["default", "serde"] }
 crossbeam-channel = { workspace = true }

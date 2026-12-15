@@ -14,7 +14,7 @@ use {
         },
         keypair::SKIP_SEED_PHRASE_VALIDATION_ARG,
     },
-    solana_core::validator::{BlockProductionMethod, BlockVerificationMethod},
+    solana_core::validator::BlockProductionMethod,
     solana_keypair::Keypair,
     solana_ledger::{blockstore_options::BlockstoreOptions, use_snapshot_archives_at_startup},
     solana_net_utils::SocketAddrSpace,
@@ -22,7 +22,6 @@ use {
     solana_rpc::{rpc::JsonRpcConfig, rpc_pubsub_service::PubSubConfig},
     solana_send_transaction_service::send_transaction_service::Config as SendTransactionServiceConfig,
     solana_signer::Signer,
-    solana_unified_scheduler_pool::DefaultSchedulerPool,
     std::{collections::HashSet, net::SocketAddr, path::PathBuf},
 };
 
@@ -758,15 +757,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             ),
     )
     .arg(
-        Arg::with_name("block_verification_method")
-            .long("block-verification-method")
-            .value_name("METHOD")
-            .takes_value(true)
-            .possible_values(BlockVerificationMethod::cli_names())
-            .default_value(BlockVerificationMethod::default().into())
-            .help(BlockVerificationMethod::cli_message()),
-    )
-    .arg(
         Arg::with_name("block_production_method")
             .long("block-production-method")
             .value_name("METHOD")
@@ -804,14 +794,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .long("enable-scheduler-bindings")
             .takes_value(false)
             .help("Enables external processes to connect and manage block production"),
-    )
-    .arg(
-        Arg::with_name("unified_scheduler_handler_threads")
-            .long("unified-scheduler-handler-threads")
-            .value_name("COUNT")
-            .takes_value(true)
-            .validator(|s| is_within_range(s, 1..))
-            .help(DefaultSchedulerPool::cli_message()),
     )
     .arg(
         Arg::with_name("execution_arenas")

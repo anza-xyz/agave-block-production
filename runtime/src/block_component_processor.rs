@@ -31,7 +31,6 @@ use {
     solana_hash::Hash,
     solana_measure::measure_us,
     solana_pubkey::Pubkey,
-    solana_svm_timings::ExecuteTimings,
     solana_transaction_error::TransactionError,
     std::{collections::HashSet, sync::Arc},
     thiserror::Error,
@@ -411,8 +410,7 @@ impl BlockComponentProcessor {
         allow_initial_update_parent: bool,
         finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
         migration_status: &MigrationStatus,
-        execute_timings: &mut ExecuteTimings,
-    ) -> Result<(), BlockComponentProcessorError> {
+    ) -> Result<Option<ValidatedBlockFooter>, BlockComponentProcessorError> {
         let slot = bank.slot();
         let VersionedBlockMarker::V1(marker) = marker;
 
@@ -425,9 +423,9 @@ impl BlockComponentProcessor {
             // Header and genesis cert can be processed either:
             // - once migration is fully enabled, or
             // - while we're still in the migration phase (to let us advance it)
-            BlockMarkerV1::BlockHeader(header) if markers_fully_enabled || in_migration => {
-                self.on_header(header.inner(), bank.parent_slot())
-            }
+            BlockMarkerV1::BlockHeader(header) if markers_fully_enabled || in_migration => self
+                .on_header(header.inner(), bank.parent_slot())
+                .map(|()| None),
             BlockMarkerV1::GenesisCertificate(genesis_cert_block_marker)
                 if markers_fully_enabled || in_migration =>
             {
@@ -437,22 +435,25 @@ impl BlockComponentProcessor {
                     genesis_cert_block_marker.into_inner(),
                     migration_status,
                 )
+                .map(|()| None)
             }
 
             // Everything else is only valid once migration is complete
-            BlockMarkerV1::BlockFooter(footer) if markers_fully_enabled => self.on_footer(
-                &migration_status.my_pubkey(),
-                bank,
-                parent_bank,
-                shred_version,
-                footer.into_inner(),
-                finalization_cert_sender,
-                execute_timings,
-            ),
+            BlockMarkerV1::BlockFooter(footer) if markers_fully_enabled => self
+                .on_footer(
+                    &migration_status.my_pubkey(),
+                    bank,
+                    parent_bank,
+                    shred_version,
+                    footer.into_inner(),
+                    finalization_cert_sender,
+                )
+                .map(Some),
 
             BlockMarkerV1::UpdateParent(update_parent) if markers_fully_enabled => {
                 if fast_leader_handover_active {
                     self.on_update_parent(slot, update_parent.inner(), allow_initial_update_parent)
+                        .map(|()| None)
                 } else {
                     Err(BlockComponentProcessorError::SpuriousUpdateParent)
                 }
@@ -598,8 +599,7 @@ impl BlockComponentProcessor {
         shred_version: u16,
         footer: VersionedBlockFooter,
         finalization_cert_sender: Option<&Sender<SmallVec<[Certificate; 2]>>>,
-        execute_timings: &mut ExecuteTimings,
-    ) -> Result<(), BlockComponentProcessorError> {
+    ) -> Result<ValidatedBlockFooter, BlockComponentProcessorError> {
         self.stage.on_footer()?;
 
         let VersionedBlockFooter::V1(footer) = footer;
@@ -642,22 +642,6 @@ impl BlockComponentProcessor {
             }
         };
 
-        // We need to wait for any in progress execution before modifying account state
-        if let Some((result, execute_time)) = bank.wait_for_completed_scheduler() {
-            execute_timings.accumulate(&execute_time);
-            result?;
-        }
-
-        let _ = Self::update_bank_with_footer_fields(
-            bank,
-            block_producer_time_nanos,
-            Some(bank_hash),
-            reward_cert,
-            footer_input
-                .as_ref()
-                .map(|(validators, slot)| (validators, *slot)),
-        )?;
-
         // Send finalization cert(s) to consensus pool
         if let Some((finalize_cert, notarize_cert)) = pool_input
             && let Some(sender) = finalization_cert_sender
@@ -678,7 +662,12 @@ impl BlockComponentProcessor {
             }
         }
 
-        Ok(())
+        Ok(ValidatedBlockFooter {
+            block_producer_time_nanos,
+            bank_hash,
+            reward_cert,
+            final_cert_input: footer_input,
+        })
     }
 
     fn on_header(
@@ -803,6 +792,31 @@ impl BlockComponentProcessor {
             update_us,
             vote_accounts_updated,
         })
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedBlockFooter {
+    block_producer_time_nanos: i64,
+    bank_hash: Hash,
+    reward_cert: Option<ValidatedRewardCert>,
+    final_cert_input: Option<(HashSet<Pubkey>, Slot)>,
+}
+
+impl ValidatedBlockFooter {
+    pub fn apply(self, bank: &Bank) -> Result<(), BlockComponentProcessorError> {
+        let final_cert_input = self
+            .final_cert_input
+            .as_ref()
+            .map(|(validators, slot)| (validators, *slot));
+        BlockComponentProcessor::update_bank_with_footer_fields(
+            bank,
+            self.block_producer_time_nanos,
+            Some(self.bank_hash),
+            self.reward_cert,
+            final_cert_input,
+        )?;
+        Ok(())
     }
 }
 
@@ -1009,8 +1023,9 @@ mod tests {
                 shred_version,
                 footer,
                 None,
-                &mut ExecuteTimings::default(),
             )
+            .unwrap()
+            .apply(&bank)
             .unwrap();
 
         assert_eq!(processor.stage, BlockComponentStage::AcceptingAlpentick);
@@ -1078,8 +1093,9 @@ mod tests {
                 shred_version,
                 footer,
                 None,
-                &mut ExecuteTimings::default(),
             )
+            .unwrap()
+            .apply(&bank)
             .unwrap();
 
         // Verify clock sysvar was updated
@@ -1135,15 +1151,7 @@ mod tests {
             notar_reward_cert: None,
         });
         let bank = BankWithScheduler::new_without_scheduler(bank);
-        let result = processor.on_footer(
-            &my_pubkey,
-            &bank,
-            parent,
-            shred_version,
-            footer,
-            None,
-            &mut ExecuteTimings::default(),
-        );
+        let result = processor.on_footer(&my_pubkey, &bank, parent, shred_version, footer, None);
         if should_pass {
             result.unwrap();
         } else {
@@ -1183,15 +1191,7 @@ mod tests {
         let bank = BankWithScheduler::new_without_scheduler(bank);
         assert!(matches!(
             processor
-                .on_footer(
-                    &my_pubkey,
-                    &bank,
-                    parent,
-                    shred_version,
-                    footer,
-                    None,
-                    &mut ExecuteTimings::default(),
-                )
+                .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None,)
                 .unwrap_err(),
             BlockComponentProcessorError::NanosecondClockOutOfBounds
         ));
@@ -1219,15 +1219,7 @@ mod tests {
         let bank = BankWithScheduler::new_without_scheduler(bank);
         assert!(matches!(
             processor
-                .on_footer(
-                    &my_pubkey,
-                    &bank,
-                    parent,
-                    shred_version,
-                    footer,
-                    None,
-                    &mut ExecuteTimings::default(),
-                )
+                .on_footer(&my_pubkey, &bank, parent, shred_version, footer, None,)
                 .unwrap_err(),
             BlockComponentProcessorError::NanosecondClockOutOfBounds
         ));
@@ -1331,16 +1323,17 @@ mod tests {
                 let (bank, parent) = (bank.clone(), parent.clone());
                 Box::new(move |processor, migration_status| {
                     let bank = BankWithScheduler::new_without_scheduler(bank);
-                    processor.on_marker(
-                        &bank,
-                        parent,
-                        shred_version,
-                        marker,
-                        allow_initial_update_parent,
-                        None,
-                        migration_status,
-                        &mut ExecuteTimings::default(),
-                    )
+                    processor
+                        .on_marker(
+                            &bank,
+                            parent,
+                            shred_version,
+                            marker,
+                            allow_initial_update_parent,
+                            None,
+                            migration_status,
+                        )
+                        .map(|_validated_footer| ())
                 })
             }
         };
@@ -1385,19 +1378,20 @@ mod tests {
                 let (bank, parent) = (bank.clone(), parent.clone());
                 Box::new(move |processor, migration_status| {
                     let bank = BankWithScheduler::new_without_scheduler(bank);
-                    processor.on_marker(
-                        &bank,
-                        parent,
-                        shred_version,
-                        VersionedBlockMarker::from_update_parent(UpdateParentV1 {
-                            new_parent_slot: 0,
-                            new_parent_block_id: BlockId::default(),
-                        }),
-                        allow_initial_update_parent,
-                        None,
-                        migration_status,
-                        &mut ExecuteTimings::default(),
-                    )
+                    processor
+                        .on_marker(
+                            &bank,
+                            parent,
+                            shred_version,
+                            VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+                                new_parent_slot: 0,
+                                new_parent_block_id: BlockId::default(),
+                            }),
+                            allow_initial_update_parent,
+                            None,
+                            migration_status,
+                        )
+                        .map(|_validated_footer| ())
                 })
             }
         };

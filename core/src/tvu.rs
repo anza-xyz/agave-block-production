@@ -55,6 +55,7 @@ use {
     },
     solana_keypair::Keypair,
     solana_ledger::{
+        block_verification_sessions::BlockVerificationSessions,
         blockstore::{
             Blockstore, BlockstoreCleanupService, MAX_COMPLETED_SLOTS_IN_CHANNEL,
             UpdateParentReceiver,
@@ -146,8 +147,6 @@ pub struct TvuConfig {
     // Validators which should be given priority when serving repairs
     pub repair_whitelist: Arc<RwLock<HashSet<Pubkey>>>,
     pub wait_for_vote_to_start_leader: bool,
-    pub replay_forks_threads: NonZeroUsize,
-    pub replay_transactions_threads: NonZeroUsize,
     pub shred_sigverify_threads: NonZeroUsize,
     pub bls_sigverify_threads: NonZeroUsize,
     pub turbine_xdp_sender: Option<TurbineXdpSender>,
@@ -163,8 +162,6 @@ impl Default for TvuConfig {
             repair_validators: None,
             repair_whitelist: Arc::new(RwLock::new(HashSet::default())),
             wait_for_vote_to_start_leader: false,
-            replay_forks_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
-            replay_transactions_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
             shred_sigverify_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
             bls_sigverify_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
             turbine_xdp_sender: None,
@@ -253,6 +250,7 @@ impl Tvu {
         vote_connection_cache: Arc<ConnectionCache>,
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
+        block_verification_sessions: BlockVerificationSessions,
     ) -> Result<Self, String> {
         let migration_status = bank_forks.read().unwrap().migration_status();
 
@@ -595,8 +593,6 @@ impl Tvu {
             wait_for_vote_to_start_leader: tvu_config.wait_for_vote_to_start_leader,
             tower_storage: tower_storage.clone(),
             wait_to_vote_slot,
-            replay_forks_threads: tvu_config.replay_forks_threads,
-            replay_transactions_threads: tvu_config.replay_transactions_threads,
             blockstore: blockstore.clone(),
             bank_forks: bank_forks.clone(),
             cluster_info: cluster_info.clone(),
@@ -609,6 +605,7 @@ impl Tvu {
             replay_highest_frozen,
             highest_parent_ready,
             replay_arena: tvu_config.replay_arena,
+            block_verification_sessions,
         };
 
         let voting_service = VotingService::new(
@@ -928,6 +925,12 @@ pub mod tests {
                 bank_forks_controller_receiver,
             },
             reward_vote_aggregates_sender,
+            BlockVerificationSessions::new(block_verification_stage::run_scheduler(
+                block_verification_stage::SchedulerConfig::default(),
+                exit.clone(),
+                bank_forks.clone(),
+                block_verification_stage::TransactionExecutionContext::default(),
+            )),
         )
         .expect("assume success");
         exit.store(true, Ordering::Relaxed);

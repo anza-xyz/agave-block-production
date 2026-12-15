@@ -18,7 +18,6 @@ use {
     solana_ledger::{
         blockstore::{Blockstore, UpdateParentReceiver},
         blockstore_meta::{SlotMeta, UpdateParentInfo},
-        blockstore_processor::AsyncVerificationProgress,
         entry_notifier_interface::EntryUpdateParentInfo,
         entry_notifier_service::{EntryNotification, EntryNotifierSender},
     },
@@ -124,7 +123,6 @@ fn try_restart_slot_from_update_parent(
     blockstore: &Blockstore,
     bank_forks: &RwLock<BankForks>,
     progress: &mut ProgressMap,
-    async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     slot: Slot,
     replay_vote_sender: &ReplayVoteSender,
     migration_status: &MigrationStatus,
@@ -204,7 +202,6 @@ fn try_restart_slot_from_update_parent(
         [slot],
         bank_forks,
         progress,
-        async_verification_freelist,
         transaction_status_sender.map(|transaction_status_sender| {
             (
                 transaction_status_sender,
@@ -242,7 +239,6 @@ pub(super) fn process_soft_dead_slots(
     rpc_subscriptions: &Option<Arc<solana_rpc::rpc_subscriptions::RpcSubscriptions>>,
     slot_status_notifier: &Option<solana_rpc::slot_status_notifier::SlotStatusNotifier>,
     progress: &mut ProgressMap,
-    async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     replay_vote_sender: &ReplayVoteSender,
     migration_status: &MigrationStatus,
     entry_notification_sender: Option<&EntryNotifierSender>,
@@ -282,7 +278,6 @@ pub(super) fn process_soft_dead_slots(
                 blockstore.as_ref(),
                 bank_forks,
                 progress,
-                async_verification_freelist,
                 slot,
                 replay_vote_sender,
                 migration_status,
@@ -333,7 +328,6 @@ pub(super) fn handle_update_parent_interrupts(
     blockstore: &Blockstore,
     bank_forks: &RwLock<BankForks>,
     progress: &mut ProgressMap,
-    async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     update_parent_receiver: &UpdateParentReceiver,
     replay_vote_sender: &ReplayVoteSender,
     migration_status: &MigrationStatus,
@@ -346,7 +340,6 @@ pub(super) fn handle_update_parent_interrupts(
             blockstore,
             bank_forks,
             progress,
-            async_verification_freelist,
             signal.slot,
             replay_vote_sender,
             migration_status,
@@ -368,7 +361,6 @@ pub(super) fn handle_abandoned_bank(
     update_parent: &VersionedUpdateParent,
     bank_forks: &RwLock<BankForks>,
     progress: &mut ProgressMap,
-    async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     duplicate_slots_to_repair: &mut DuplicateSlotsToRepair,
     purge_repair_slot_counter: &mut PurgeRepairSlotCounter,
     tbft_structs: Option<&mut TowerBFTStructures>,
@@ -437,7 +429,6 @@ pub(super) fn handle_abandoned_bank(
         [bank_slot],
         bank_forks,
         progress,
-        async_verification_freelist,
         process_active_banks_context
             .transaction_status_sender
             .as_ref()

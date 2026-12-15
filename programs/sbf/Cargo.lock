@@ -1254,6 +1254,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-verification-stage"
+version = "5.0.0-alpha.0"
+dependencies = [
+ "agave-scheduling-utils",
+ "agave-transaction-view",
+ "ahash 0.8.12",
+ "bytes",
+ "crossbeam-channel",
+ "eager",
+ "log",
+ "shaq",
+ "solana-accounts-db",
+ "solana-clock",
+ "solana-entry",
+ "solana-hash",
+ "solana-measure",
+ "solana-metrics",
+ "solana-pubkey 4.4.0",
+ "solana-runtime",
+ "solana-runtime-transaction",
+ "solana-signature",
+ "solana-svm-timings",
+ "solana-svm-transaction",
+ "solana-transaction",
+ "solana-transaction-error",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "blst"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6501,6 +6530,7 @@ dependencies = [
  "arrayvec",
  "bincode",
  "bitvec",
+ "block-verification-stage",
  "bytes",
  "chrono",
  "crossbeam-channel",
@@ -7290,6 +7320,7 @@ dependencies = [
  "agave-worker-pool",
  "anyhow",
  "bitflags 2.13.2",
+ "block-verification-stage",
  "bytes",
  "bzip2",
  "chrono",

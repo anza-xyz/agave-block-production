@@ -33,7 +33,6 @@ use {
         input_parsers::{cluster_type_of, pubkey_of, pubkeys_of},
         input_validators::{
             is_parsable, is_pubkey, is_pubkey_or_keypair, is_slot, is_valid_percentage,
-            is_within_range,
         },
     },
     solana_cli_output::{CliAccount, OutputFormat, display::build_balance_message},
@@ -43,7 +42,6 @@ use {
         cost_update_service::report_cost_tracker_stats,
         resource_limits::adjust_nofile_limit,
         system_monitor_service::{SystemMonitorService, SystemMonitorStatsReportConfig},
-        validator::BlockVerificationMethod,
     },
     solana_cost_model::{cost_model::CostModel, cost_tracker::CostTracker},
     solana_entry::entry::create_ticks,
@@ -84,7 +82,6 @@ use {
     solana_system_interface::program as system_program,
     solana_transaction::sanitized::MessageHash,
     solana_transaction_status::parse_ui_instruction,
-    solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_vote::vote_state_view::VoteStateView,
     solana_vote_program::{
         self,
@@ -1610,14 +1607,14 @@ fn main() {
                 ),
         )
         .arg(
+            // deprecated in v5.0.0
             Arg::with_name("block_verification_method")
                 .long("block-verification-method")
                 .value_name("METHOD")
                 .takes_value(true)
-                .possible_values(BlockVerificationMethod::cli_names())
-                .default_value(BlockVerificationMethod::default().into())
                 .global(true)
-                .help(BlockVerificationMethod::cli_message()),
+                .help("DEPRECATED: No-op, blocks are verified by the block verification stage")
+                .hidden(hidden_unless_forced()),
         )
         .arg(
             Arg::with_name("skip_inter_slot_verification")
@@ -1627,13 +1624,14 @@ fn main() {
                 .help("Skip inter-slot parent block ID verification while processing the ledger"),
         )
         .arg(
+            // deprecated in v5.0.0
             Arg::with_name("unified_scheduler_handler_threads")
                 .long("unified-scheduler-handler-threads")
                 .value_name("COUNT")
                 .takes_value(true)
-                .validator(|s| is_within_range(s, 1..))
                 .global(true)
-                .help(DefaultSchedulerPool::cli_message()),
+                .help("DEPRECATED: No-op, the unified scheduler is no longer used for replay")
+                .hidden(hidden_unless_forced()),
         )
         .arg(
             Arg::with_name("output_format")

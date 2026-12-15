@@ -293,6 +293,7 @@ dependencies = [
  "agave-snapshots",
  "agave-votor-messages",
  "assert_cmd",
+ "block-verification-stage",
  "chrono",
  "clap 2.34.0",
  "crossbeam-channel",
@@ -357,7 +358,6 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-version",
  "solana-vote",
  "solana-vote-program",
@@ -1321,6 +1321,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "block-verification-stage"
+version = "5.0.0-alpha.0"
+dependencies = [
+ "agave-scheduling-utils",
+ "agave-transaction-view",
+ "ahash 0.8.12",
+ "bytes",
+ "crossbeam-channel",
+ "eager",
+ "log",
+ "shaq",
+ "solana-accounts-db",
+ "solana-clock",
+ "solana-entry",
+ "solana-hash",
+ "solana-measure",
+ "solana-metrics",
+ "solana-pubkey 4.4.0",
+ "solana-runtime",
+ "solana-runtime-transaction",
+ "solana-signature",
+ "solana-svm-timings",
+ "solana-svm-transaction",
+ "solana-transaction",
+ "solana-transaction-error",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6511,6 +6540,7 @@ dependencies = [
  "arrayvec",
  "bincode",
  "bitvec",
+ "block-verification-stage",
  "bytes",
  "chrono",
  "crossbeam-channel",
@@ -7261,6 +7291,7 @@ dependencies = [
  "agave-worker-pool",
  "anyhow",
  "bitflags 2.13.2",
+ "block-verification-stage",
  "bytes",
  "bzip2",
  "chrono",

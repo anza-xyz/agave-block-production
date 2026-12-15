@@ -19,7 +19,7 @@ use {
         repair::{
             malicious_repair_handler::MaliciousRepairConfig, repair_handler::RepairHandlerType,
         },
-        validator::{BlockProductionMethod, BlockVerificationMethod, ValidatorConfig},
+        validator::{BlockProductionMethod, ValidatorConfig},
     },
     solana_download_utils::download_snapshot_archive,
     solana_epoch_schedule::MINIMUM_SLOTS_PER_EPOCH,
@@ -2132,40 +2132,6 @@ fn test_boot_from_local_state_missing_archive() {
     );
     info!("Waiting for validator to create snapshots... DONE");
 }
-/// Randomizes block verification methods across validators and proves the mixed-method
-/// cluster still interoperates end to end.
-#[test]
-#[serial]
-fn test_randomly_mixed_block_verification_methods_between_bootstrap_and_not() {
-    // tailored logging just to see two block verification methods are working correctly
-    agave_logger::setup_with_default(
-        "solana_metrics::metrics=warn,solana_core=warn,\
-         solana_runtime::installed_scheduler_pool=trace,solana_ledger::blockstore_processor=debug,\
-         info",
-    );
-
-    let num_nodes = BlockVerificationMethod::COUNT;
-    let mut config =
-        ClusterConfig::new_with_equal_stakes(num_nodes, DEFAULT_MINT_LAMPORTS, DEFAULT_NODE_STAKE);
-
-    // Overwrite block_verification_method with shuffled variants
-    let mut methods = BlockVerificationMethod::iter().collect::<Vec<_>>();
-    methods.shuffle(&mut rand::rng());
-    for (validator_config, method) in config.validator_configs.iter_mut().zip_eq(methods) {
-        validator_config.block_verification_method = method;
-    }
-
-    let local = LocalCluster::new(&mut config, SocketAddrSpace::Unspecified);
-    cluster_tests::spend_and_verify_all_nodes(
-        &local.entry_point_info,
-        &local.funding_keypair,
-        num_nodes,
-        HashSet::new(),
-        SocketAddrSpace::Unspecified,
-        &cluster_tests::TpuSender::new(),
-    );
-}
-
 /// Randomizes block production methods across validators and checks the heterogeneous
 /// producers still land transactions and maintain cluster progress.
 #[test]

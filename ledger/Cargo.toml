@@ -38,6 +38,7 @@ agave-votor-messages = { workspace = true }
 agave-worker-pool = { workspace = true }
 anyhow = { workspace = true }
 bitflags = { workspace = true }
+block-verification-stage = { path = "../block-verification-stage" }
 bytes = { workspace = true }
 bzip2 = { workspace = true }
 chrono = { workspace = true, features = ["default"] }

@@ -170,6 +170,7 @@ impl BlockVerificationStage {
 #[derive(Debug)]
 pub struct BlockVerificationSession<SchedulingState> {
     bank_id: BankId,
+    slot: Slot,
     replay_message_sender: Sender<ReplayToBlockVerificationMessage>,
     scheduling_state: PhantomData<fn() -> SchedulingState>,
 }
@@ -188,6 +189,7 @@ where
 
         Ok(BlockVerificationSession::<Aborted> {
             bank_id: self.bank_id,
+            slot: self.slot,
             replay_message_sender: self.replay_message_sender,
             scheduling_state: PhantomData,
         })
@@ -195,6 +197,14 @@ where
 }
 
 impl<SchedulingState> BlockVerificationSession<SchedulingState> {
+    pub fn bank_id(&self) -> BankId {
+        self.bank_id
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
     fn send(
         &self,
         message: ReplayToBlockVerificationMessage,
@@ -220,6 +230,7 @@ impl BlockVerificationSession<Started> {
 
         let session = Self {
             bank_id,
+            slot,
             replay_message_sender,
             scheduling_state: PhantomData,
         };
@@ -252,6 +263,7 @@ impl BlockVerificationSession<Started> {
 
         Ok(BlockVerificationSession::<AllEntriesSubmitted> {
             bank_id: self.bank_id,
+            slot: self.slot,
             replay_message_sender: self.replay_message_sender,
             scheduling_state: PhantomData,
         })

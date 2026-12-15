@@ -90,6 +90,41 @@ fn block_with_no_entries_notifying_that_all_entries_are_submitted_passes_verific
 }
 
 #[test]
+fn session_keeps_its_bank_id_and_slot_in_every_scheduling_state() {
+    const VERIFIED_BANK_ID: BankId = BankId::new(48_271);
+    const VERIFIED_SLOT: Slot = 391_048_557;
+    const ABORTED_BANK_ID: BankId = BankId::new(90_163);
+    const ABORTED_SLOT: Slot = 391_048_612;
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let stage = run_scheduler(
+        TEST_SCHEDULER_CONFIG,
+        shutdown_flag.clone(),
+        TestBank::new().bank_forks(),
+        TransactionExecutionContext::default(),
+    );
+
+    let started = stage
+        .begin_block(VERIFIED_BANK_ID, VERIFIED_SLOT, BOGUS_HASH)
+        .unwrap();
+    assert_eq!(started.bank_id(), VERIFIED_BANK_ID);
+    assert_eq!(started.slot(), VERIFIED_SLOT);
+    let all_entries_submitted = started.notify_all_entries_submitted().unwrap();
+    assert_eq!(all_entries_submitted.bank_id(), VERIFIED_BANK_ID);
+    assert_eq!(all_entries_submitted.slot(), VERIFIED_SLOT);
+
+    let aborted = stage
+        .begin_block(ABORTED_BANK_ID, ABORTED_SLOT, BOGUS_HASH)
+        .unwrap()
+        .abort_block_verification()
+        .unwrap();
+    assert_eq!(aborted.bank_id(), ABORTED_BANK_ID);
+    assert_eq!(aborted.slot(), ABORTED_SLOT);
+
+    shutdown_flag.store(true, Ordering::Relaxed);
+    assert_matches!(stage.join(), Ok(()));
+}
+
+#[test]
 fn aborting_block_before_all_entries_submitted_sends_aborted_and_releases_bank_id_and_slot() {
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let stage = run_scheduler(

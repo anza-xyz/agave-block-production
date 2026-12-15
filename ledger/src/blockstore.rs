@@ -883,7 +883,7 @@ impl Blockstore {
                 let parent_slot = parent.unwrap_or(slot);
                 let mut entries = create_ticks(
                     num_ticks * (std::cmp::max(1, slot - parent_slot)),
-                    0,
+                    1,
                     *parent_hash,
                 );
                 blockhashes.insert(slot, entries.last().unwrap().hash);

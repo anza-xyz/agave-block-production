@@ -542,7 +542,6 @@ dependencies = [
  "solana-test-validator",
  "solana-time-utils",
  "solana-turbine",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote-program",
@@ -8038,6 +8037,7 @@ dependencies = [
  "bencher",
  "bincode",
  "bitvec",
+ "block-verification-stage",
  "bytes",
  "chrono",
  "criterion",
@@ -8145,8 +8145,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-turbine",
- "solana-unified-scheduler-logic",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -9074,6 +9072,7 @@ dependencies = [
  "agave-worker-pool",
  "anyhow",
  "bitflags 2.13.2",
+ "block-verification-stage",
  "bs58",
  "bytes",
  "bzip2",
@@ -9152,7 +9151,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-vote",
  "solana-vote-program",
  "spl-generic-token",
@@ -10062,7 +10060,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -10362,7 +10359,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-transaction-status-client-types",
- "solana-unified-scheduler-logic",
  "solana-version",
  "solana-vote",
  "solana-vote-interface",
@@ -11593,60 +11589,6 @@ dependencies = [
  "solana-packet",
  "solana-streamer",
  "solana-transaction-error",
-]
-
-[[package]]
-name = "solana-unified-scheduler-logic"
-version = "5.0.0-alpha.0"
-dependencies = [
- "agave-transaction-view",
- "bytes",
- "solana-clock",
- "solana-hash",
- "solana-instruction 4.0.0",
- "solana-message",
- "solana-pubkey 4.4.0",
- "solana-runtime-transaction",
- "solana-signature",
- "solana-svm-transaction",
- "solana-transaction",
- "static_assertions",
- "test-case",
- "wincode",
-]
-
-[[package]]
-name = "solana-unified-scheduler-pool"
-version = "5.0.0-alpha.0"
-dependencies = [
- "agave-jemalloc",
- "agave-logger",
- "agave-wake-channel",
- "crossbeam-channel",
- "crossbeam-queue",
- "crossbeam-utils",
- "dashmap",
- "derive_more 2.1.1",
- "log",
- "scopeguard",
- "solana-clock",
- "solana-cost-model",
- "solana-entry",
- "solana-hash",
- "solana-keypair",
- "solana-metrics",
- "solana-pubkey 4.4.0",
- "solana-runtime",
- "solana-runtime-transaction",
- "solana-svm",
- "solana-svm-timings",
- "solana-system-transaction",
- "solana-transaction-error",
- "solana-unified-scheduler-logic",
- "solana-unified-scheduler-pool",
- "static_assertions",
- "test-case",
- "tikv-jemallocator",
 ]
 
 [[package]]

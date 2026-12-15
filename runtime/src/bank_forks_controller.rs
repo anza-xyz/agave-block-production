@@ -1,5 +1,5 @@
 use {
-    crate::{bank::Bank, bank_forks::BankForks, installed_scheduler_pool::BankWithScheduler},
+    crate::{bank::Bank, bank_forks::BankForks},
     agave_votor_messages::consensus_message::Block,
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded},
     log::warn,
@@ -26,7 +26,7 @@ pub enum BankForksControllerError {
 pub enum BankForksCommand {
     InsertBank {
         bank: Box<Bank>,
-        response_sender: Sender<Option<BankWithScheduler>>,
+        response_sender: Sender<Option<Arc<Bank>>>,
     },
     ClearBank {
         slot: Slot,
@@ -68,7 +68,7 @@ impl fmt::Display for BankForksCommand {
 }
 
 pub trait BankForksController: Send + Sync {
-    fn insert_bank(&self, bank: Bank) -> Result<BankWithScheduler, BankForksControllerError>;
+    fn insert_bank(&self, bank: Bank) -> Result<Arc<Bank>, BankForksControllerError>;
 
     fn enqueue_set_root(&self, new_root: Block);
 
@@ -149,7 +149,7 @@ impl BankForksControllerHandle {
 }
 
 impl BankForksController for BankForksControllerHandle {
-    fn insert_bank(&self, bank: Bank) -> Result<BankWithScheduler, BankForksControllerError> {
+    fn insert_bank(&self, bank: Bank) -> Result<Arc<Bank>, BankForksControllerError> {
         let slot = bank.slot();
         let (response_sender, response_receiver) = bounded(1);
         let bank = self.send_command(
@@ -281,11 +281,7 @@ mod tests {
         let bank = Bank::new_from_parent(parent_bank, SlotLeader::default(), 1);
         let block_id = BlockId::new_unique();
         bank.set_block_id(Some(block_id));
-        let bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(bank)
-            .clone_without_scheduler();
+        let bank = bank_forks.write().unwrap().insert(bank);
         let command = SetRootCommand {
             new_root: Block { slot: 1, block_id },
         };
@@ -345,16 +341,7 @@ mod tests {
                         slot,
                         response_sender,
                     } => {
-                        let bank_to_clear =
-                            replay_bank_forks.read().unwrap().get_with_scheduler(slot);
-                        if let Some(bank) = bank_to_clear {
-                            let _ = bank.wait_for_completed_scheduler();
-                        }
-
-                        {
-                            let mut bank_forks = replay_bank_forks.write().unwrap();
-                            bank_forks.clear_bank(slot, false);
-                        }
+                        replay_bank_forks.write().unwrap().clear_bank(slot, false);
                         response_sender.send(()).unwrap();
                     }
                 }

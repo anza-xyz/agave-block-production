@@ -3,9 +3,6 @@
 use {
     crate::{
         bank::{Bank, BankId, SquashTiming, bank_hash_details},
-        installed_scheduler_pool::{
-            BankWithScheduler, InstalledSchedulerPoolArc, SchedulingContext,
-        },
         snapshot_controller::SnapshotController,
     },
     agave_feature_set,
@@ -16,7 +13,6 @@ use {
     solana_hash::Hash,
     solana_measure::measure::Measure,
     solana_program_runtime::program_cache::fork_graph::{BlockRelation, ForkGraph},
-    solana_unified_scheduler_logic::SchedulingMode,
     std::{
         collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
         ops::Index,
@@ -74,12 +70,11 @@ struct SetRootTimings {
 }
 
 pub struct BankForks {
-    banks: HashMap<Slot, BankWithScheduler>,
+    banks: HashMap<Slot, Arc<Bank>>,
     descendants: HashMap<Slot, HashSet<Slot>>,
     root: Slot,
     working_slot: Slot,
     sharable_banks: SharableBanks,
-    scheduler_pool: Option<InstalledSchedulerPoolArc>,
 
     /// The status tracker for the Alpenglow migration. Initialized via either
     /// the genesis or snapshot bank and then updated via block replay.
@@ -99,19 +94,10 @@ impl BankForks {
         let root_slot = root_bank.slot();
 
         let mut banks = HashMap::new();
-        banks.insert(
-            root_slot,
-            BankWithScheduler::new_without_scheduler(root_bank.clone()),
-        );
+        banks.insert(root_slot, root_bank.clone());
 
         for parent in root_bank.parents_iter() {
-            if banks
-                .insert(
-                    parent.slot(),
-                    BankWithScheduler::new_without_scheduler(parent.clone()),
-                )
-                .is_some()
-            {
+            if banks.insert(parent.slot(), parent.clone()).is_some() {
                 // All ancestors have already been inserted by another fork
                 break;
             }
@@ -135,7 +121,6 @@ impl BankForks {
             },
             banks,
             descendants,
-            scheduler_pool: None,
             migration_status,
         }));
 
@@ -156,7 +141,7 @@ impl BankForks {
         MigrationStatus::initialize(root_epoch, ff_activation_slot, genesis_cert, epoch_schedule)
     }
 
-    pub fn banks(&self) -> &HashMap<Slot, BankWithScheduler> {
+    pub fn banks(&self) -> &HashMap<Slot, Arc<Bank>> {
         &self.banks
     }
 
@@ -197,7 +182,7 @@ impl BankForks {
     pub fn slots_to_clear(
         &self,
         slots: impl IntoIterator<Item = Slot>,
-    ) -> (BTreeSet<Slot>, Vec<BankWithScheduler>) {
+    ) -> (BTreeSet<Slot>, Vec<Arc<Bank>>) {
         let root = self.root();
         let mut slots_to_purge = BTreeSet::new();
         let mut bank_slots_to_clear = BTreeSet::new();
@@ -224,7 +209,7 @@ impl BankForks {
         let banks_to_clear = bank_slots_to_clear
             .into_iter()
             .map(|slot| {
-                self.get_with_scheduler(slot)
+                self.get(slot)
                     .expect("bank slot was present while collecting slots to clear")
             })
             .collect();
@@ -235,7 +220,7 @@ impl BankForks {
         self.banks
             .iter()
             .filter(|(_, b)| b.is_frozen())
-            .map(|(&k, b)| (k, b.clone_without_scheduler()))
+            .map(|(&k, b)| (k, b.clone()))
     }
 
     pub fn active_bank_slots(&self) -> Vec<Slot> {
@@ -246,13 +231,8 @@ impl BankForks {
             .collect()
     }
 
-    pub fn get_with_scheduler(&self, bank_slot: Slot) -> Option<BankWithScheduler> {
-        self.banks.get(&bank_slot).map(|b| b.clone_with_scheduler())
-    }
-
     pub fn get(&self, bank_slot: Slot) -> Option<Arc<Bank>> {
-        self.get_with_scheduler(bank_slot)
-            .map(|b| b.clone_without_scheduler())
+        self.banks.get(&bank_slot).cloned()
     }
 
     pub fn get_with_checked_hash(
@@ -286,30 +266,9 @@ impl BankForks {
         self.sharable_banks.root()
     }
 
-    pub fn install_scheduler_pool(&mut self, pool: InstalledSchedulerPoolArc) {
-        info!("Installed new scheduler_pool into bank_forks: {pool:?}");
-        assert!(
-            self.scheduler_pool.replace(pool).is_none(),
-            "Reinstalling scheduler pool isn't supported"
-        );
-    }
-
-    pub fn insert(&mut self, bank: Bank) -> BankWithScheduler {
-        self.insert_with_scheduling_mode(SchedulingMode::BlockVerification, bank)
-    }
-
-    pub fn insert_with_scheduling_mode(
-        &mut self,
-        mode: SchedulingMode,
-        bank: Bank,
-    ) -> BankWithScheduler {
+    pub fn insert(&mut self, bank: Bank) -> Arc<Bank> {
         let bank = Arc::new(bank);
-        let bank = if let Some(scheduler_pool) = &self.scheduler_pool {
-            Self::install_scheduler_into_bank(scheduler_pool, mode, bank)
-        } else {
-            BankWithScheduler::new_without_scheduler(bank)
-        };
-        let prev = self.banks.insert(bank.slot(), bank.clone_with_scheduler());
+        let prev = self.banks.insert(bank.slot(), bank.clone());
         assert!(prev.is_none());
         let slot = bank.slot();
         self.descendants.entry(slot).or_default();
@@ -324,27 +283,7 @@ impl BankForks {
         bank
     }
 
-    fn install_scheduler_into_bank(
-        scheduler_pool: &InstalledSchedulerPoolArc,
-        mode: SchedulingMode,
-        bank: Arc<Bank>,
-    ) -> BankWithScheduler {
-        let context = SchedulingContext::new(bank.clone());
-        let Some(scheduler) = scheduler_pool.take_scheduler(context) else {
-            return BankWithScheduler::new_without_scheduler(bank);
-        };
-        let bank_with_scheduler = BankWithScheduler::new(bank, Some(scheduler));
-        // Skip registering for block production. Both the tvu main loop in the replay stage
-        // and PohRecorder don't support _concurrent block production_ at all. It's strongly
-        // assumed that block is produced in singleton way and it's actually desired, while
-        // ignoring the opportunity cost of (hopefully rare!) fork switching...
-        if matches!(mode, SchedulingMode::BlockVerification) {
-            scheduler_pool.register_timeout_listener(bank_with_scheduler.create_timeout_listener());
-        }
-        bank_with_scheduler
-    }
-
-    pub fn remove(&mut self, slot: Slot) -> Option<BankWithScheduler> {
+    pub fn remove(&mut self, slot: Slot) -> Option<Arc<Bank>> {
         let bank = self.banks.remove(&slot)?;
         for parent in bank.proper_ancestors() {
             let Entry::Occupied(mut entry) = self.descendants.entry(parent) else {
@@ -393,11 +332,7 @@ impl BankForks {
     }
 
     pub fn working_bank(&self) -> Arc<Bank> {
-        self.banks[&self.highest_slot()].clone_without_scheduler()
-    }
-
-    pub fn working_bank_with_scheduler(&self) -> BankWithScheduler {
-        self.banks[&self.highest_slot()].clone_with_scheduler()
+        self.banks[&self.highest_slot()].clone()
     }
 
     /// Clears associated banks from BankForks.
@@ -405,7 +340,7 @@ impl BankForks {
         &mut self,
         slots: I,
         write_bank_hash_details: bool,
-    ) -> (Vec<(Slot, BankId)>, Vec<BankWithScheduler>)
+    ) -> (Vec<(Slot, BankId)>, Vec<Arc<Bank>>)
     where
         I: Iterator<Item = &'a Slot>,
     {
@@ -428,10 +363,6 @@ impl BankForks {
     }
 
     /// Clears a bank from bank forks. Panics if the bank is not present in bank forks.
-    ///
-    /// Callers must quiesce any scheduler for this bank before calling this
-    /// method. ReplayStage does that outside the `BankForks` write lock before
-    /// servicing clear-bank controller commands.
     pub fn clear_bank(&mut self, slot: Slot, write_bank_hash_details: bool) {
         let (slots_to_purge, removed_banks) =
             self.dump_slots(std::iter::once(&slot), write_bank_hash_details);
@@ -452,7 +383,7 @@ impl BankForks {
         root: Slot,
         snapshot_controller: Option<&SnapshotController>,
         highest_super_majority_root: Option<Slot>,
-    ) -> (Vec<BankWithScheduler>, SetRootMetrics) {
+    ) -> (Vec<Arc<Bank>>, SetRootMetrics) {
         let old_epoch = self.sharable_banks.root().epoch();
 
         let root_bank = &self
@@ -551,7 +482,7 @@ impl BankForks {
         root: Slot,
         snapshot_controller: Option<&SnapshotController>,
         highest_super_majority_root: Option<Slot>,
-    ) -> Vec<BankWithScheduler> {
+    ) -> Vec<Arc<Bank>> {
         let program_cache_prune_start = Instant::now();
         let set_root_start = Instant::now();
         let (removed_banks, set_root_metrics) =
@@ -687,7 +618,7 @@ impl BankForks {
         &mut self,
         root: Slot,
         highest_super_majority_root: Option<Slot>,
-    ) -> (Vec<BankWithScheduler>, u64, u64) {
+    ) -> (Vec<Arc<Bank>>, u64, u64) {
         // We want to collect timing separately, and the 2nd collect requires
         // a unique borrow to self which is already borrowed by self.banks
         let mut prune_slots_time = Measure::start("prune_slots");
@@ -758,10 +689,6 @@ impl Drop for BankForks {
     fn drop(&mut self) {
         info!("BankForks::drop(): started...");
         self.banks.clear();
-
-        if let Some(scheduler_pool) = self.scheduler_pool.take() {
-            scheduler_pool.uninstalled_from_bank_forks();
-        }
         info!("BankForks::drop(): ...finished");
     }
 }
@@ -777,21 +704,15 @@ mod tests {
                 GenesisConfigInfo, create_genesis_config, create_genesis_config_with_leader,
                 create_genesis_config_with_tower_leader,
             },
-            installed_scheduler_pool::{
-                InstalledScheduler, ResultWithTimings, ScheduleResult, SchedulerId,
-                UninstalledScheduler, UninstalledSchedulerBox, initialized_result_with_timings,
-            },
         },
         agave_feature_set::FeatureSet,
-        agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
         agave_votor_messages::{
             certificate::{CertSignature, GenesisCert},
             consensus_message::Block,
             migration::{GENESIS_CERTIFICATE_ACCOUNT, MIGRATION_SLOT_OFFSET},
             wire::{WireBlockCertMessage, WireCertSignature},
         },
-        crossbeam_channel::{Receiver, Sender, bounded},
-        solana_account::{Account, AccountSharedData},
+        solana_account::Account,
         solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
         solana_clock::UnixTimestamp,
         solana_epoch_schedule::EpochSchedule,
@@ -799,76 +720,11 @@ mod tests {
         solana_leader_schedule::SlotLeader,
         solana_pubkey::Pubkey,
         solana_rent::Rent,
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_sdk_ids::system_program,
         solana_signer::Signer,
-        solana_transaction_error::TransactionError,
-        solana_unified_scheduler_logic::OrderedTaskId,
         solana_vote_program::vote_state::BlockTimestamp,
-        std::{assert_matches, fmt::Debug, thread, time::Duration},
+        std::assert_matches,
     };
-
-    struct BlockingScheduler {
-        context: SchedulingContext,
-        wait_started_sender: Sender<()>,
-        release_receiver: Receiver<()>,
-    }
-
-    impl Debug for BlockingScheduler {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("BlockingScheduler")
-                .field("slot", &self.context.slot())
-                .finish_non_exhaustive()
-        }
-    }
-
-    impl InstalledScheduler for BlockingScheduler {
-        fn id(&self) -> SchedulerId {
-            1
-        }
-
-        fn context(&self) -> &SchedulingContext {
-            &self.context
-        }
-
-        fn schedule_execution(
-            &self,
-            _transaction: RuntimeTransaction<ResolvedTransactionView<bytes::Bytes>>,
-            _task_id: OrderedTaskId,
-        ) -> ScheduleResult {
-            Ok(())
-        }
-
-        fn recover_error_after_abort(&mut self) -> TransactionError {
-            unreachable!("blocking test scheduler never aborts")
-        }
-
-        fn wait_for_termination(
-            self: Box<Self>,
-            is_dropped: bool,
-        ) -> (ResultWithTimings, UninstalledSchedulerBox) {
-            assert!(!is_dropped);
-            self.wait_started_sender.send(()).unwrap();
-            self.release_receiver
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
-            (
-                initialized_result_with_timings(),
-                Box::new(NoopUninstalledScheduler),
-            )
-        }
-
-        fn pause_for_recent_blockhash(&mut self) {}
-
-        fn unpause_after_taken(&self) {}
-    }
-
-    #[derive(Debug)]
-    struct NoopUninstalledScheduler;
-
-    impl UninstalledScheduler for NoopUninstalledScheduler {
-        fn return_to_pool(self: Box<Self>) {}
-    }
 
     // This test verifies that BankForks::new_rw_arc() doesn't create a reference cycle.
     //
@@ -905,81 +761,6 @@ mod tests {
         let bank_forks = bank_forks.read().unwrap();
         assert_eq!(bank_forks[1u64].tick_height(), 1);
         assert_eq!(bank_forks.working_bank().tick_height(), 1);
-    }
-
-    #[test]
-    fn test_clear_bank_after_scheduler_wait() {
-        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
-        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
-        let root_bank = bank_forks.read().unwrap()[0].clone();
-        let child_bank = Arc::new(Bank::new_from_parent(root_bank, SlotLeader::default(), 1));
-        let (wait_started_sender, wait_started_receiver) = bounded(1);
-        let (release_sender, release_receiver) = bounded(1);
-
-        let bank_with_scheduler = BankWithScheduler::new(
-            child_bank.clone(),
-            Some(Box::new(BlockingScheduler {
-                context: SchedulingContext::new(child_bank.clone()),
-                wait_started_sender,
-                release_receiver,
-            })),
-        );
-        let account_key = Keypair::new().pubkey();
-        child_bank.store_account(
-            &account_key,
-            &AccountSharedData::new(42, 0, &system_program::ID),
-        );
-        assert!(child_bank.get_account(&account_key).is_some());
-
-        {
-            let mut bank_forks = bank_forks.write().unwrap();
-            assert!(bank_forks.banks.insert(1, bank_with_scheduler).is_none());
-            bank_forks.descendants.entry(1).or_default();
-            for parent in child_bank.proper_ancestors() {
-                bank_forks.descendants.entry(parent).or_default().insert(1);
-            }
-            bank_forks.working_slot = 1;
-            bank_forks
-                .sharable_banks
-                .working_bank
-                .store(child_bank.clone());
-        }
-
-        let clear_bank_forks = bank_forks.clone();
-        let (finish_done_sender, finish_done_receiver) = bounded(1);
-        let finish_thread = thread::spawn(move || {
-            let bank_to_clear = clear_bank_forks
-                .read()
-                .unwrap()
-                .get_with_scheduler(1)
-                .unwrap();
-            let _ = bank_to_clear.wait_for_completed_scheduler();
-            clear_bank_forks.write().unwrap().clear_bank(1, false);
-            finish_done_sender.send(()).unwrap();
-        });
-
-        wait_started_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-        assert!(
-            finish_done_receiver
-                .recv_timeout(Duration::from_millis(50))
-                .is_err()
-        );
-
-        // The scheduler drain is blocked, but `BankForks` readers must not be.
-        assert!(bank_forks.read().unwrap().get(0).is_some());
-        // The removed bank's account state must also remain available until
-        // the scheduler workers are done using it.
-        assert!(child_bank.get_account(&account_key).is_some());
-
-        release_sender.send(()).unwrap();
-        finish_thread.join().unwrap();
-        finish_done_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-        // A removed bank's write cache stays until the bank drops
-        assert!(child_bank.get_account(&account_key).is_some());
     }
 
     fn make_root_bank_for_migration_status_test(

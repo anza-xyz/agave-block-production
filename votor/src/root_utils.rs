@@ -14,9 +14,8 @@ use {
         rpc_subscriptions::RpcSubscriptions,
     },
     solana_runtime::{
-        bank_forks::BankForks, bank_forks_controller::BankForksController,
-        installed_scheduler_pool::BankWithScheduler, snapshot_controller::SnapshotController,
-        transaction_execution::TransactionStatusSender,
+        bank::Bank, bank_forks::BankForks, bank_forks_controller::BankForksController,
+        snapshot_controller::SnapshotController, transaction_execution::TransactionStatusSender,
     },
     solana_time_utils::timestamp,
     std::{
@@ -106,7 +105,7 @@ pub fn check_and_handle_new_root<CB>(
     highest_super_majority_root: Option<Slot>,
     bank_notification_sender: &Option<BankNotificationSenderConfig>,
     transaction_status_sender: Option<&TransactionStatusSender>,
-    drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+    drop_bank_sender: &Sender<Vec<Arc<Bank>>>,
     blockstore: &Blockstore,
     leader_schedule_cache: &Arc<LeaderScheduleCache>,
     bank_forks: &RwLock<BankForks>,
@@ -206,7 +205,7 @@ pub fn set_bank_forks_root<CB>(
     bank_forks: &RwLock<BankForks>,
     snapshot_controller: Option<&SnapshotController>,
     highest_super_majority_root: Option<Slot>,
-    drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+    drop_bank_sender: &Sender<Vec<Arc<Bank>>>,
     callback: CB,
 ) where
     CB: FnOnce(&BankForks),
@@ -221,7 +220,7 @@ pub fn set_bank_forks_root<CB>(
         bank_forks
             .get_non_rooted(new_root, highest_super_majority_root)
             .filter_map(|slot| {
-                bank_forks.get_with_scheduler(slot).map(|bank| {
+                bank_forks.get(slot).map(|bank| {
                     let is_orphaned = slot > old_root && !new_root_ancestors.contains(&slot);
                     (bank, is_orphaned)
                 })
@@ -231,18 +230,13 @@ pub fn set_bank_forks_root<CB>(
 
     let mut orphaned_slot_bank_ids = Vec::new();
     for (bank, is_orphaned) in &banks_to_remove {
-        // Quiesce all banks whose shared slot state will be purged before waiting on schedulers.
-        // Banks removed because they are rooted ancestors are already frozen and do not need the
-        // retirement barrier.
+        // Quiesce all banks whose shared slot state will be purged. Banks removed because they are
+        // rooted ancestors are already frozen and do not need the retirement barrier.
         if *is_orphaned {
             bank.quiesce_transaction_execution();
             orphaned_slot_bank_ids.push((bank.slot(), bank.bank_id()));
         }
     }
-    for (bank, _) in &banks_to_remove {
-        let _ = bank.wait_for_completed_scheduler();
-    }
-
     if !orphaned_slot_bank_ids.is_empty() {
         // Clear these banks' slot-keyed caches inline so we are not waiting on the lazy Accounts
         // Background Service. Waiting could stall replay if we recreate a bank for this slot.

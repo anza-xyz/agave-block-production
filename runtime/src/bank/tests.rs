@@ -3767,11 +3767,7 @@ fn test_add_duplicate_static_program() {
     let slot = bank.slot().saturating_add(1);
     let mut bank = Bank::new_from_parent(bank, SlotLeader::default(), slot);
     bank.add_mockup_builtin(solana_vote_program::id(), MockBuiltin::register);
-    let bank = bank_forks
-        .write()
-        .unwrap()
-        .insert(bank)
-        .clone_without_scheduler();
+    let bank = bank_forks.write().unwrap().insert(bank);
 
     let vote_loader_account = bank.get_account(&solana_vote_program::id()).unwrap();
     let new_vote_loader_account = bank.get_account(&solana_vote_program::id()).unwrap();
@@ -5051,11 +5047,7 @@ fn test_account_ids_after_program_ids() {
     let slot = bank.slot().saturating_add(1);
     let mut bank = Bank::new_from_parent(bank, SlotLeader::default(), slot);
     bank.add_mockup_builtin(solana_vote_program::id(), MockBuiltin::register);
-    let bank = bank_forks
-        .write()
-        .unwrap()
-        .insert(bank)
-        .clone_without_scheduler();
+    let bank = bank_forks.write().unwrap().insert(bank);
 
     let result = bank.process_transaction(&tx);
     assert_eq!(result, Ok(()));
@@ -5345,11 +5337,7 @@ fn test_ref_account_key_after_program_id() {
     let slot = bank.slot().saturating_add(1);
     let mut bank = Bank::new_from_parent(bank, SlotLeader::default(), slot);
     bank.add_mockup_builtin(solana_vote_program::id(), MockBuiltin::register);
-    let bank = bank_forks
-        .write()
-        .unwrap()
-        .insert(bank)
-        .clone_without_scheduler();
+    let bank = bank_forks.write().unwrap().insert(bank);
 
     let instruction = Instruction::new_with_wincode(solana_vote_program::id(), &10, account_metas);
     let mut tx = Transaction::new_signed_with_payer(

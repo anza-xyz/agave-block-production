@@ -1,7 +1,7 @@
 use {
     crossbeam_channel::{Receiver, SendError, Sender, TryRecvError},
     solana_clock::Slot,
-    solana_runtime::{bank::Bank, installed_scheduler_pool::BankWithScheduler},
+    solana_runtime::bank::Bank,
     std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -14,7 +14,7 @@ pub enum PohServiceMessage {
         next_leader_slot: Option<(Slot, Slot)>,
     },
     SetBank {
-        bank: BankWithScheduler,
+        bank: Arc<Bank>,
     },
 }
 
@@ -51,17 +51,11 @@ impl PohController {
     }
 
     /// Signal to PoH to use a new bank.
-    pub fn set_bank_sync(
-        &mut self,
-        bank: BankWithScheduler,
-    ) -> Result<(), SendError<PohServiceMessage>> {
+    pub fn set_bank_sync(&mut self, bank: Arc<Bank>) -> Result<(), SendError<PohServiceMessage>> {
         self.send_and_wait_on_pending_message(PohServiceMessage::SetBank { bank })
     }
 
-    pub fn set_bank(
-        &mut self,
-        bank: BankWithScheduler,
-    ) -> Result<(), SendError<PohServiceMessage>> {
+    pub fn set_bank(&mut self, bank: Arc<Bank>) -> Result<(), SendError<PohServiceMessage>> {
         self.send_message(PohServiceMessage::SetBank { bank })
     }
 

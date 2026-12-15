@@ -24,6 +24,7 @@ agave-feature-set = { workspace = true }
 agave-logger = { workspace = true }
 agave-reserved-account-keys = { workspace = true }
 agave-snapshots = { workspace = true }
+block-verification-stage = { path = "../block-verification-stage" }
 chrono = { workspace = true, features = ["default"] }
 clap = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -86,7 +87,6 @@ solana-system-interface = { workspace = true }
 solana-transaction = { workspace = true }
 solana-transaction-context = { workspace = true }
 solana-transaction-status = { workspace = true }
-solana-unified-scheduler-pool = { workspace = true, features = ["dev-context-only-utils"] }
 solana-version = { workspace = true }
 solana-vote = { workspace = true }
 solana-vote-program = { workspace = true }

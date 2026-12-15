@@ -186,7 +186,7 @@ where
         let parent = bank_forks.read().unwrap().get(slot - 1).unwrap().clone();
         let bank = Bank::new_from_parent(parent.clone(), *parent.leader(), slot);
         let bank = bank_forks.write().unwrap().insert(bank);
-        f(bank.clone_without_scheduler().as_ref(), mint_keypair);
+        f(bank.as_ref(), mint_keypair);
         // Set root to make sure we don't end up with too many account storage entries
         // and to allow snapshotting of bank and the purging logic on status_cache to
         // kick in
@@ -297,7 +297,7 @@ fn test_slots_to_snapshot() {
                 let new_slot = current_bank.slot() + 1;
                 let leader = *current_bank.leader();
                 let new_bank = Bank::new_from_parent(current_bank, leader, new_slot);
-                current_bank = bank_forks.write().unwrap().insert(new_bank).clone();
+                current_bank = bank_forks.write().unwrap().insert(new_bank);
             }
             bank_forks
                 .read()
@@ -422,8 +422,7 @@ fn test_bank_forks_incremental_snapshot() {
         let bank = {
             let parent = bank_forks.read().unwrap().get(slot - 1).unwrap();
             let bank = Bank::new_from_parent(parent.clone(), *parent.leader(), slot);
-            let bank_scheduler = bank_forks.write().unwrap().insert(bank);
-            let bank = bank_scheduler.clone_without_scheduler();
+            let bank = bank_forks.write().unwrap().insert(bank);
 
             let key = solana_pubkey::new_rand();
             let tx = system_transaction::transfer(mint_keypair, &key, 1, bank.last_blockhash());
@@ -436,7 +435,7 @@ fn test_bank_forks_incremental_snapshot() {
             bank.fill_bank_with_ticks_for_tests();
             bank.set_block_id(Some(BlockId::default()));
 
-            bank_scheduler
+            bank
         };
 
         // Set root to make sure we don't end up with too many account storage entries
@@ -659,11 +658,7 @@ fn test_snapshots_with_background_services(request_fastboot: bool) {
         {
             let parent = bank_forks.read().unwrap().get(slot - 1).unwrap();
             let bank = Bank::new_from_parent(parent.clone(), *parent.leader(), slot);
-            let bank = bank_forks
-                .write()
-                .unwrap()
-                .insert(bank)
-                .clone_without_scheduler();
+            let bank = bank_forks.write().unwrap().insert(bank);
 
             let key = solana_pubkey::new_rand();
             let tx = system_transaction::transfer(mint_keypair, &key, 1, bank.last_blockhash());
@@ -839,11 +834,7 @@ fn test_fastboot_snapshots_teardown(exit_backpressure: bool) {
         // Make a new bank and process some transactions
         let parent_bank = bank_forks.read().unwrap().get(slot - 1).unwrap();
         let child_bank = Bank::new_from_parent(parent_bank.clone(), *parent_bank.leader(), slot);
-        let bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(child_bank)
-            .clone_without_scheduler();
+        let bank = bank_forks.write().unwrap().insert(child_bank);
 
         let key = solana_pubkey::new_rand();
         let tx = system_transaction::transfer(mint_keypair, &key, 1, bank.last_blockhash());

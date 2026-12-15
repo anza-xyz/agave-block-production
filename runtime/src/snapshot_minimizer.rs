@@ -690,11 +690,7 @@ mod tests {
         // No slot holds a minimized account, so all three are purged as dead slots;
         // tombstone_slot's storage still carries the tombstone
         let child_bank = Bank::new_from_parent(bank.clone(), *bank.leader(), slot + 1);
-        let child_bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(child_bank)
-            .clone_without_scheduler();
+        let child_bank = bank_forks.write().unwrap().insert(child_bank);
         SnapshotMinimizer::minimize(&child_bank, slot + 1, DashSet::new(), false);
 
         assert!(
@@ -764,11 +760,7 @@ mod tests {
         // purged as dead slots; tombstone_slot's tombstone-only storage produces no index
         // reclaims at all
         let child_bank = Bank::new_from_parent(bank.clone(), *bank.leader(), slot + 1);
-        let child_bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(child_bank)
-            .clone_without_scheduler();
+        let child_bank = bank_forks.write().unwrap().insert(child_bank);
         SnapshotMinimizer::minimize(&child_bank, slot + 1, DashSet::new(), false);
 
         assert!(
@@ -799,11 +791,7 @@ mod tests {
         let pubkey_to_keep = Pubkey::new_unique();
         let slot = bank.slot() + 1;
         let bank = Bank::new_from_parent(bank.clone(), *bank.leader(), slot);
-        let bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(bank)
-            .clone_without_scheduler();
+        let bank = bank_forks.write().unwrap().insert(bank);
         bank.register_unique_recent_blockhash_for_test();
         bank.transfer(
             1_000_000_000,

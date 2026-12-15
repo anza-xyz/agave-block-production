@@ -636,11 +636,7 @@ mod test {
             SlotLeader::default(),
             1,
         );
-        let root_bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(root_bank)
-            .clone_without_scheduler();
+        let root_bank = bank_forks.write().unwrap().insert(root_bank);
 
         let (rooted_transaction, rooted_signature) = {
             let transaction = system_transaction::transfer(
@@ -655,11 +651,7 @@ mod test {
         };
 
         let working_child = Bank::new_from_parent(root_bank.clone(), SlotLeader::default(), 2);
-        let working_bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(working_child)
-            .clone_without_scheduler();
+        let working_bank = bank_forks.write().unwrap().insert(working_child);
 
         let (non_rooted_transaction, non_rooted_signature) = {
             let transaction = system_transaction::transfer(
@@ -921,11 +913,7 @@ mod test {
             SlotLeader::default(),
             1,
         );
-        let root_bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(root_bank)
-            .clone_without_scheduler();
+        let root_bank = bank_forks.write().unwrap().insert(root_bank);
 
         let (rooted_transaction, rooted_signature) = {
             let transaction = system_transaction::transfer(
@@ -949,11 +937,7 @@ mod test {
         root_bank.store_account(&nonce_address, &nonce_account);
 
         let working_child = Bank::new_from_parent(root_bank.clone(), SlotLeader::default(), 2);
-        let working_bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(working_child)
-            .clone_without_scheduler();
+        let working_bank = bank_forks.write().unwrap().insert(working_child);
 
         let (non_rooted_transaction, non_rooted_signature) = {
             let transaction = system_transaction::transfer(

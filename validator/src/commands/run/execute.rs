@@ -37,8 +37,8 @@ use {
         snapshot_packager_service::SnapshotPackagerService,
         system_monitor_service::SystemMonitorService,
         validator::{
-            BlockProductionMethod, BlockVerificationMethod, SchedulerPacing, Validator,
-            ValidatorConfig, ValidatorLogConfig, ValidatorStartProgress,
+            BlockProductionMethod, SchedulerPacing, Validator, ValidatorConfig, ValidatorLogConfig,
+            ValidatorStartProgress,
         },
     },
     solana_genesis_utils::MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
@@ -110,7 +110,6 @@ pub fn execute(
         block_production_num_workers,
         ip_echo_server_threads,
         rayon_global_threads,
-        replay_forks_threads,
         replay_transactions_threads,
         tpu_sigverify_threads: _,
         tpu_transaction_forward_receive_threads: _,
@@ -122,8 +121,6 @@ pub fn execute(
         tvu_bls_sigverify_threads,
     } = num_threads;
 
-    let unified_scheduler_handler_threads =
-        value_t!(matches, "unified_scheduler_handler_threads", usize).ok();
     let execution_arenas = value_t!(matches, "execution_arenas", usize).ok();
 
     let identity_keypair = Arc::new(run_args.identity_keypair);
@@ -563,7 +560,6 @@ pub fn execute(
         use_snapshot_archives_at_startup,
         ip_echo_server_threads,
         rayon_global_threads,
-        replay_forks_threads,
         replay_transactions_threads,
         tvu_shred_sigverify_threads: tvu_sigverify_threads,
         tvu_bls_sigverify_threads,
@@ -571,12 +567,6 @@ pub fn execute(
             .is_present("no_delay_leader_block_for_pending_fork"),
         turbine_mode: TurbineMode::default(),
         broadcast_stage_type: BroadcastStageType::Standard,
-        block_verification_method: value_t_or_exit!(
-            matches,
-            "block_verification_method",
-            BlockVerificationMethod
-        ),
-        unified_scheduler_handler_threads,
         execution_arenas,
         block_production_method: value_t_or_exit!(
             matches,

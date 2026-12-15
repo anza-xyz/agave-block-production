@@ -1,8 +1,4 @@
 //! The `rpc` module implements the Solana RPC interface.
-#[cfg(feature = "dev-context-only-utils")]
-use solana_runtime::installed_scheduler_pool::{
-    BankWithScheduler, InstalledSchedulerPool, SchedulingContext,
-};
 use {
     crate::{
         filter::filter_allows,
@@ -4862,6 +4858,7 @@ pub fn create_test_transaction_entries(
 pub fn populate_blockstore_for_tests(
     entries: Vec<Entry>,
     bank: Arc<Bank>,
+    bank_forks: &Arc<RwLock<BankForks>>,
     blockstore: Arc<Blockstore>,
     max_complete_transaction_status_slot: Arc<AtomicU64>,
 ) {
@@ -4895,21 +4892,17 @@ pub fn populate_blockstore_for_tests(
             sender: transaction_status_sender,
             dependency_tracker: None,
         };
-    let pool = solana_unified_scheduler_pool::DefaultSchedulerPool::new_for_verification(
-        None,
-        None,
-        Some(transaction_status_sender),
-        None,
-        None,
-    );
-
-    let context = SchedulingContext::new(bank.clone());
-    let scheduler = pool.take_scheduler(context).unwrap();
-    let bank = BankWithScheduler::new(bank, Some(scheduler));
-
     // Check that process_entries successfully writes can_commit transactions statuses, and
     // that they are matched properly by get_rooted_block
-    solana_ledger::blockstore_processor::process_entries_for_tests(&bank, entries).unwrap();
+    let start_hash = bank.confirmed_last_blockhash();
+    solana_ledger::blockstore_processor::process_entries_for_tests(
+        bank_forks,
+        &bank,
+        start_hash,
+        entries,
+        Some(transaction_status_sender),
+    )
+    .unwrap();
 
     transaction_status_service.join().unwrap();
 }
@@ -5314,6 +5307,7 @@ pub mod tests {
             populate_blockstore_for_tests(
                 entries,
                 self.working_bank(),
+                &self.bank_forks,
                 self.blockstore.clone(),
                 self.max_complete_transaction_status_slot.clone(),
             );
@@ -5428,12 +5422,7 @@ pub mod tests {
             for (i, root) in roots.iter().enumerate() {
                 let new_bank =
                     Bank::new_from_parent(parent_bank.clone(), *parent_bank.leader(), *root);
-                parent_bank = self
-                    .bank_forks
-                    .write()
-                    .unwrap()
-                    .insert(new_bank)
-                    .clone_without_scheduler();
+                parent_bank = self.bank_forks.write().unwrap().insert(new_bank);
                 let parent = if i > 0 { roots[i - 1] } else { 0 };
                 fill_blockstore_slot_with_ticks(
                     &self.blockstore,
@@ -5474,12 +5463,7 @@ pub mod tests {
             let parent_bank = self.working_bank();
             let leader = *parent_bank.leader();
             let child_bank = Bank::new_from_parent(parent_bank, leader, slot);
-            let bank = self
-                .bank_forks
-                .write()
-                .unwrap()
-                .insert(child_bank)
-                .clone_without_scheduler();
+            let bank = self.bank_forks.write().unwrap().insert(child_bank);
 
             let new_block_commitment = BlockCommitmentCache::new(
                 HashMap::new(),
@@ -5756,7 +5740,7 @@ pub mod tests {
         let slot = bank.slot();
         bank.freeze();
         let mut forks = rpc.bank_forks.write().unwrap();
-        let bank = forks.insert(bank).clone_without_scheduler();
+        let bank = forks.insert(bank);
         forks.set_root(slot, None, None);
         rpc.block_commitment_cache
             .write()
@@ -5804,12 +5788,8 @@ pub mod tests {
         // An unrooted fork with different stakes cannot populate or change the cached response.
         let mut fork = Bank::new_from_parent(Arc::clone(&bank), SlotLeader::default(), 2);
         fork.set_epoch_stakes_for_test(0, rank_map_test_stakes(&[400]));
-        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = rpc
-            .bank_forks
-            .write()
-            .unwrap()
-            .insert(fork)
-            .clone_without_scheduler();
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank =
+            rpc.bank_forks.write().unwrap().insert(fork);
         let rooted = rpc
             .meta
             .runtime
@@ -6259,7 +6239,7 @@ pub mod tests {
                 / RATE_SCALE as f64;
             {
                 let mut forks = meta.bank_forks.write().unwrap();
-                bank = forks.insert(next).clone_without_scheduler();
+                bank = forks.insert(next);
                 forks.set_root(slot, None, None);
             }
             meta.block_commitment_cache

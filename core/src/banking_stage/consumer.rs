@@ -1520,11 +1520,7 @@ mod tests {
         store_address_lookup_table(&bank, address_table_key, address_table_state);
 
         let new_bank = Bank::new_from_parent(bank, SlotLeader::new_unique(), 2);
-        let bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(new_bank)
-            .clone_without_scheduler();
+        let bank = bank_forks.write().unwrap().insert(new_bank);
 
         record_receiver.shutdown();
         record_receiver.restart(bank.bank_id());

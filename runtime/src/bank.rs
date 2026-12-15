@@ -61,7 +61,6 @@ use {
             VersionedEpochStakes,
         },
         inflation_rewards::points::InflationPointCalculationEvent,
-        installed_scheduler_pool::{BankWithScheduler, InstalledSchedulerRwLock},
         leader_schedule_utils::leader_schedule_from_vote_accounts,
         rent_collector::RentCollector,
         reward_info::RewardInfo,
@@ -3798,11 +3797,7 @@ impl Bank {
     /// Register a new recent blockhash in the bank's recent blockhash queue. Called when a bank
     /// reaches its max tick height. Can be called by tests to get new blockhashes for transaction
     /// processing without advancing to a new bank slot.
-    fn register_recent_blockhash(&self, blockhash: &Hash, scheduler: &InstalledSchedulerRwLock) {
-        // This is needed because recent_blockhash updates necessitate synchronizations for
-        // consistent tx check_age handling.
-        BankWithScheduler::wait_for_paused_scheduler(self, scheduler);
-
+    fn register_recent_blockhash(&self, blockhash: &Hash) {
         // Only acquire the write lock for the blockhash queue on block boundaries because
         // readers can starve this write lock acquisition and ticks would be slowed down too
         // much if the write lock is acquired for each tick.
@@ -3815,10 +3810,7 @@ impl Bank {
     // gating this under #[cfg(feature = "dev-context-only-utils")] isn't easy due to
     // solana-program-test's usage...
     pub fn register_unique_recent_blockhash_for_test(&self) {
-        self.register_recent_blockhash(
-            &Hash::new_unique(),
-            &BankWithScheduler::no_scheduler_available(),
-        )
+        self.register_recent_blockhash(&Hash::new_unique())
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -3845,14 +3837,14 @@ impl Bank {
     ///
     /// This is NOT thread safe because if tick height is updated by two different threads, the
     /// block boundary condition could be missed.
-    pub fn register_tick(&self, hash: &Hash, scheduler: &InstalledSchedulerRwLock) {
+    pub fn register_tick(&self, hash: &Hash) {
         assert!(
             !self.freeze_started(),
             "register_tick() working on a bank that is already frozen or is undergoing freezing!"
         );
 
         if self.is_block_boundary(self.tick_height.load(Relaxed) + 1) {
-            self.register_recent_blockhash(hash, scheduler);
+            self.register_recent_blockhash(hash);
         }
 
         // ReplayStage will start computing the accounts delta hash when it
@@ -3865,7 +3857,7 @@ impl Bank {
 
     #[cfg(feature = "dev-context-only-utils")]
     pub fn register_tick_for_test(&self, hash: &Hash) {
-        self.register_tick(hash, &BankWithScheduler::no_scheduler_available())
+        self.register_tick(hash)
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -6213,14 +6205,10 @@ impl Bank {
     }
 
     pub fn fill_bank_with_ticks_for_tests(&self) {
-        self.do_fill_bank_with_ticks_for_tests(&BankWithScheduler::no_scheduler_available())
-    }
-
-    pub(crate) fn do_fill_bank_with_ticks_for_tests(&self, scheduler: &InstalledSchedulerRwLock) {
         if self.tick_height.load(Relaxed) < self.max_tick_height {
             let last_blockhash = self.last_blockhash();
             while self.last_blockhash() == last_blockhash {
-                self.register_tick(&Hash::new_unique(), scheduler)
+                self.register_tick(&Hash::new_unique())
             }
         } else {
             warn!("Bank already reached max tick height, cannot fill it with more ticks");
@@ -7200,11 +7188,7 @@ impl Bank {
         slot: Slot,
     ) -> Arc<Self> {
         let bank = Bank::new_from_parent(parent, leader, slot);
-        bank_forks
-            .write()
-            .unwrap()
-            .insert(bank)
-            .clone_without_scheduler()
+        bank_forks.write().unwrap().insert(bank)
     }
 
     /// Prepare a transaction batch from a list of legacy transactions. Used for tests only.
@@ -7398,7 +7382,6 @@ impl Drop for Bank {
 pub mod test_utils {
     use {
         super::Bank,
-        crate::installed_scheduler_pool::BankWithScheduler,
         solana_account::{ReadableAccount, WritableAccount, state_traits::StateMutWincode as _},
         solana_instruction_error::LamportsError,
         solana_pubkey::Pubkey,
@@ -7408,10 +7391,6 @@ pub mod test_utils {
         std::sync::Arc,
     };
     pub fn goto_end_of_slot(bank: Arc<Bank>) {
-        goto_end_of_slot_with_scheduler(&BankWithScheduler::new_without_scheduler(bank))
-    }
-
-    pub fn goto_end_of_slot_with_scheduler(bank: &BankWithScheduler) {
         let mut tick_hash = bank.last_blockhash();
         loop {
             tick_hash = hashv(&[tick_hash.as_ref(), &[42]]);

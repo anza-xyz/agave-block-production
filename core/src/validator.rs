@@ -45,6 +45,7 @@ use {
     agave_xdp::transmitter::{Transmitter, TransmitterBuilder, XdpSender},
     anyhow::{Result, anyhow},
     arc_swap::ArcSwap,
+    block_verification_stage::TransactionExecutionContext,
     crossbeam_channel::{Receiver, bounded, unbounded},
     serde::{Deserialize, Serialize},
     solana_account::{ReadableAccount, WINCODE_CONFIG},
@@ -84,6 +85,7 @@ use {
     solana_leader_schedule::{FixedSchedule, SlotLeader},
     solana_ledger::{
         bank_forks_utils,
+        block_verification_sessions::BlockVerificationSessions,
         blockstore::{
             Blockstore, BlockstoreError, MAX_COMPLETED_SLOTS_IN_CHANNEL,
             MAX_REPLAY_WAKE_UP_SIGNALS, MAX_UPDATE_PARENT_SIGNALS, PurgeType, UpdateParentReceiver,
@@ -156,7 +158,6 @@ use {
     solana_time_utils::timestamp,
     solana_tpu_client::tpu_client::{DEFAULT_TPU_CONNECTION_POOL_SIZE, DEFAULT_VOTE_USE_QUIC},
     solana_turbine::{self, broadcast_stage::BroadcastStageType},
-    solana_unified_scheduler_pool::DefaultSchedulerPool,
     solana_validator_exit::Exit,
     solana_vote_program::vote_state::{VoteStateV4, handler::VoteStateHandler},
     std::{
@@ -183,23 +184,6 @@ use {
 
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
 const WAIT_FOR_SUPERMAJORITY_THRESHOLD_PERCENT: u64 = 80;
-
-#[derive(Clone, EnumCount, EnumIter, EnumString, VariantNames, Default, IntoStaticStr, Display)]
-#[strum(serialize_all = "kebab-case")]
-pub enum BlockVerificationMethod {
-    #[default]
-    UnifiedScheduler,
-}
-
-impl BlockVerificationMethod {
-    pub const fn cli_names() -> &'static [&'static str] {
-        Self::VARIANTS
-    }
-
-    pub fn cli_message() -> &'static str {
-        "Switch transaction scheduling method for verifying ledger entries"
-    }
-}
 
 #[derive(
     Clone,
@@ -391,7 +375,6 @@ pub struct ValidatorConfig {
     pub no_wait_for_vote_to_start_leader: bool,
     pub wait_to_vote_slot: Option<Slot>,
     pub runtime_config: RuntimeConfig,
-    pub block_verification_method: BlockVerificationMethod,
     pub block_production_method: BlockProductionMethod,
     pub block_production_num_workers: NonZeroUsize,
     pub block_production_scheduler_config: SchedulerConfig,
@@ -399,11 +382,9 @@ pub struct ValidatorConfig {
     pub enable_scheduler_bindings: bool,
     pub generator_config: Option<GeneratorConfig>,
     pub use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup,
-    pub unified_scheduler_handler_threads: Option<usize>,
     pub execution_arenas: Option<usize>,
     pub ip_echo_server_threads: NonZeroUsize,
     pub rayon_global_threads: NonZeroUsize,
-    pub replay_forks_threads: NonZeroUsize,
     pub replay_transactions_threads: NonZeroUsize,
     pub tvu_shred_sigverify_threads: NonZeroUsize,
     pub tvu_bls_sigverify_threads: NonZeroUsize,
@@ -471,7 +452,6 @@ impl ValidatorConfig {
             accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             wait_to_vote_slot: None,
             runtime_config: RuntimeConfig::default(),
-            block_verification_method: BlockVerificationMethod::default(),
             block_production_method: BlockProductionMethod::default(),
             block_production_num_workers: BankingStage::default_num_workers(),
             block_production_scheduler_config: SchedulerConfig::default(),
@@ -480,13 +460,11 @@ impl ValidatorConfig {
             enable_scheduler_bindings: false,
             generator_config: None,
             use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup::default(),
-            unified_scheduler_handler_threads: None,
             execution_arenas: None,
             // Fix threadpools to small and reasonable sizes; unit tests should
             // not be creating excessive load and benches can configure more
             ip_echo_server_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
             rayon_global_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
-            replay_forks_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
             replay_transactions_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
             tvu_shred_sigverify_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
             tvu_bls_sigverify_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
@@ -1108,8 +1086,8 @@ impl Validator {
             },
         );
         info!(
-            "Using: block-verification-method: {}, block-production-method: {}",
-            config.block_verification_method, config.block_production_method,
+            "Using: block-production-method: {}",
+            config.block_production_method,
         );
 
         let (replay_vote_sender, replay_vote_receiver) = unbounded();
@@ -1167,18 +1145,25 @@ impl Validator {
             )
         });
         let replay_arena = execution_arenas.as_ref().map(|arenas| arenas[0]);
-        let scheduler_pool = DefaultSchedulerPool::new(
-            config.unified_scheduler_handler_threads,
-            config.runtime_config.log_messages_bytes_limit,
-            transaction_status_sender.clone(),
-            Some(replay_vote_sender.clone()),
-            prioritization_fee_cache.clone(),
-            execution_arenas.clone(),
-        );
-        bank_forks
-            .write()
-            .unwrap()
-            .install_scheduler_pool(scheduler_pool);
+        let mut block_verification_sessions = {
+            let scheduler_config = block_verification_stage::SchedulerConfig {
+                num_transaction_execution_workers: config.replay_transactions_threads,
+                ..block_verification_stage::SchedulerConfig::default()
+            };
+            let transaction_execution_context = TransactionExecutionContext {
+                transaction_status_sender: transaction_status_sender.clone(),
+                log_messages_bytes_limit: config.runtime_config.log_messages_bytes_limit,
+                prioritization_fee_cache: prioritization_fee_cache.clone(),
+            };
+            let stage = block_verification_stage::run_scheduler(
+                scheduler_config,
+                exit.clone(),
+                bank_forks.clone(),
+                transaction_execution_context,
+            );
+
+            BlockVerificationSessions::new(stage)
+        };
 
         let entry_notification_sender = entry_notifier_service
             .as_ref()
@@ -1196,6 +1181,7 @@ impl Validator {
             entry_notification_sender,
             blockstore_root_scan,
             &snapshot_controller,
+            &mut block_verification_sessions,
             config,
             cluster_info.my_shred_version(),
         );
@@ -1745,8 +1731,6 @@ impl Validator {
                 repair_validators: config.repair_validators.clone(),
                 repair_whitelist: config.repair_whitelist.clone(),
                 wait_for_vote_to_start_leader,
-                replay_forks_threads: config.replay_forks_threads,
-                replay_transactions_threads: config.replay_transactions_threads,
                 shred_sigverify_threads: config.tvu_shred_sigverify_threads,
                 bls_sigverify_threads: config.tvu_bls_sigverify_threads,
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
@@ -1781,6 +1765,7 @@ impl Validator {
                 highest_finalized,
             },
             reward_aggregates_sender,
+            block_verification_sessions,
         )
         .map_err(ValidatorError::Other)?;
 
@@ -2634,6 +2619,7 @@ pub struct ProcessBlockStore<'a> {
     entry_notification_sender: Option<&'a EntryNotifierSender>,
     blockstore_root_scan: Option<BlockstoreRootScan>,
     snapshot_controller: &'a SnapshotController,
+    block_verification_sessions: &'a mut BlockVerificationSessions,
     config: &'a ValidatorConfig,
     tower: Option<Tower>,
     vote_history: Option<VoteHistory>,
@@ -2655,6 +2641,7 @@ impl<'a> ProcessBlockStore<'a> {
         entry_notification_sender: Option<&'a EntryNotifierSender>,
         blockstore_root_scan: BlockstoreRootScan,
         snapshot_controller: &'a SnapshotController,
+        block_verification_sessions: &'a mut BlockVerificationSessions,
         config: &'a ValidatorConfig,
         my_shred_version: u16,
     ) -> Self {
@@ -2671,6 +2658,7 @@ impl<'a> ProcessBlockStore<'a> {
             entry_notification_sender,
             blockstore_root_scan: Some(blockstore_root_scan),
             snapshot_controller,
+            block_verification_sessions,
             config,
             tower: None,
             vote_history: None,
@@ -2716,6 +2704,7 @@ impl<'a> ProcessBlockStore<'a> {
             self.transaction_status_sender,
             self.entry_notification_sender,
             Some(self.snapshot_controller),
+            self.block_verification_sessions,
         )
         .map_err(|err| {
             exit.store(true, Ordering::Relaxed);

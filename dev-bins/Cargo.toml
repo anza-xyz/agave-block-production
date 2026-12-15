@@ -136,7 +136,6 @@ solana-transaction = "6.0.0"
 solana-transaction-context = { path = "../transaction-context", version = "=5.0.0-alpha.0", features = ["agave-unstable-api"] }
 solana-transaction-error = "4.1.0"
 solana-transaction-status = { path = "../transaction-status", version = "=5.0.0-alpha.0", features = ["agave-unstable-api"] }
-solana-unified-scheduler-pool = { path = "../unified-scheduler-pool", version = "=5.0.0-alpha.0", features = ["agave-unstable-api"] }
 solana-version = { path = "../version", version = "=5.0.0-alpha.0", features = ["agave-unstable-api"] }
 solana-vote = { path = "../vote", version = "=5.0.0-alpha.0", features = ["agave-unstable-api"] }
 solana-vote-interface = "7.3.0"

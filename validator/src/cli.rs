@@ -183,6 +183,15 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
         usage_warning: "Banking trace has been removed.",
     );
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("block_verification_method")
+            .long("block-verification-method")
+            .value_name("METHOD")
+            .takes_value(true)
+            .help("No-op, blocks are verified by the block verification stage"),
+        usage_warning: "Blocks are now verified by the block verification stage.",
+    );
+    add_arg!(
         // deprecated in v4.3.0
         Arg::with_name("disable_banking_trace")
             .long("disable-banking-trace")
@@ -230,6 +239,15 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
         usage_warning: "Initial accounts cleaning is no longer performed.",
     );
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("replay_forks_threads")
+            .long("replay-forks-threads")
+            .value_name("NUMBER")
+            .takes_value(true)
+            .help("No-op, forks are replayed by the block verification stage"),
+        usage_warning: "Forks are now replayed by the block verification stage.",
+    );
+    add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("require_tower")
             .long("require-tower")
@@ -251,6 +269,16 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
         usage_warning: "It still overrides --tpu-max-connections-per-unstaked-peer and \
                         --tpu-max-connections-per-staked-peer, but will be removed in a future \
                         release. Set both of those instead.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("unified_scheduler_handler_threads")
+            .long("unified-scheduler-handler-threads")
+            .value_name("COUNT")
+            .takes_value(true)
+            .help("No-op, the unified scheduler is no longer used for replay"),
+        usage_warning: "Use --replay-transactions-threads to size the block verification stage's \
+                        execution workers.",
     );
     add_arg!(
         // deprecated in v4.5.0

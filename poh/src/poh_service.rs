@@ -728,7 +728,7 @@ mod tests {
             leader_schedule_cache::LeaderScheduleCache,
         },
         solana_perf::test_tx::test_tx,
-        solana_runtime::{bank::Bank, installed_scheduler_pool::BankWithScheduler},
+        solana_runtime::bank::Bank,
         solana_transaction::versioned::VersionedTransaction,
         std::time::Duration,
     };
@@ -877,9 +877,7 @@ mod tests {
         let (mut poh_controller, poh_service_message_receiver) = PohController::new();
         let (_record_sender, mut record_receiver) = record_channels(false);
 
-        poh_controller
-            .set_bank(BankWithScheduler::new_without_scheduler(bank.clone()))
-            .unwrap();
+        poh_controller.set_bank(bank.clone()).unwrap();
         let service_message = poh_service_message_receiver.try_recv().unwrap();
         PohService::handle_service_message(&poh_recorder, service_message, &mut record_receiver);
 

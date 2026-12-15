@@ -877,11 +877,7 @@ pub mod test {
         let root_bank = bank_forks.read().unwrap().root_bank();
         let child_bank =
             Bank::new_from_parent(root_bank.clone(), *root_bank.leader(), root_bank.slot() + 1);
-        let bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(child_bank)
-            .clone_without_scheduler();
+        let bank = bank_forks.write().unwrap().insert(child_bank);
 
         // Create votor event channel for test
         let (votor_event_sender, _votor_event_receiver) = bounded(100);

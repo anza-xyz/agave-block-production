@@ -242,7 +242,6 @@ fn bank_with_feature_activated(
         .write()
         .unwrap()
         .insert(bank)
-        .clone_without_scheduler()
 }
 
 #[cfg(feature = "sbf_rust")]
@@ -258,7 +257,6 @@ fn bank_with_feature_deactivated(
         .write()
         .unwrap()
         .insert(bank)
-        .clone_without_scheduler()
 }
 
 #[cfg(feature = "sbf_rust")]

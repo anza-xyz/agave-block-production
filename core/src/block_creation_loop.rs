@@ -1550,7 +1550,6 @@ mod tests {
         solana_poh_config::PohConfig,
         solana_runtime::{
             bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config_with_leader,
-            installed_scheduler_pool::BankWithScheduler,
             transaction_execution::TransactionStatusMessage,
         },
         solana_system_transaction as system_transaction,
@@ -1594,7 +1593,7 @@ mod tests {
     }
 
     impl BankForksController for TestBankForksController {
-        fn insert_bank(&self, bank: Bank) -> Result<BankWithScheduler, BankForksControllerError> {
+        fn insert_bank(&self, bank: Bank) -> Result<Arc<Bank>, BankForksControllerError> {
             Ok(self.bank_forks.write().unwrap().insert(bank))
         }
 
@@ -1608,10 +1607,6 @@ mod tests {
         }
 
         fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError> {
-            let bank_to_clear = self.bank_forks.read().unwrap().get_with_scheduler(slot);
-            if let Some(bank) = bank_to_clear {
-                let _ = bank.wait_for_completed_scheduler();
-            }
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
         }

@@ -103,15 +103,10 @@ impl VoteSimulator {
             let parent = *walk.get_parent().unwrap().data();
             let parent_bank = self.bank_forks.read().unwrap().get(parent).unwrap();
             let new_bank = Bank::new_from_parent(parent_bank.clone(), SlotLeader::default(), slot);
-            let new_bank = self
-                .bank_forks
-                .write()
-                .unwrap()
-                .insert(new_bank)
-                .clone_without_scheduler();
+            let new_bank = self.bank_forks.write().unwrap().insert(new_bank);
             self.progress
                 .entry(slot)
-                .or_insert_with(|| ForkProgress::new(Hash::default(), None, None, 0, 0, None));
+                .or_insert_with(|| ForkProgress::new(Hash::default(), None, None, 0, 0));
             for (pubkey, vote) in cluster_votes.iter() {
                 if vote.contains(&parent) {
                     let keypairs = self.validator_keypairs.get(pubkey).unwrap();
@@ -295,7 +290,7 @@ impl VoteSimulator {
     ) {
         self.progress
             .entry(slot)
-            .or_insert_with(|| ForkProgress::new(Hash::default(), None, None, 0, 0, None))
+            .or_insert_with(|| ForkProgress::new(Hash::default(), None, None, 0, 0))
             .fork_stats
             .lockout_intervals
             .push(LockoutInterval {
@@ -308,7 +303,7 @@ impl VoteSimulator {
     pub fn clear_lockout_intervals(&mut self, slot: Slot) {
         self.progress
             .entry(slot)
-            .or_insert_with(|| ForkProgress::new(Hash::default(), None, None, 0, 0, None))
+            .or_insert_with(|| ForkProgress::new(Hash::default(), None, None, 0, 0))
             .fork_stats
             .lockout_intervals
             .clear()
@@ -437,15 +432,7 @@ pub fn initialize_state_with(
     let mut progress = ProgressMap::default();
     progress.insert(
         0,
-        ForkProgress::new_from_bank(
-            &bank0,
-            bank0.leader_id(),
-            &Pubkey::default(),
-            None,
-            0,
-            0,
-            None,
-        ),
+        ForkProgress::new_from_bank(&bank0, bank0.leader_id(), &Pubkey::default(), None, 0, 0),
     );
     let heaviest_subtree_fork_choice =
         HeaviestSubtreeForkChoice::new_from_bank_forks(bank_forks.clone());

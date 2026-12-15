@@ -1738,6 +1738,7 @@ pub(crate) mod tests {
             )
             .0,
             bank,
+            &bank_forks,
             blockstore.clone(),
             blockstore_max_complete_slot,
         );
@@ -1864,6 +1865,7 @@ pub(crate) mod tests {
             )
             .0,
             bank,
+            &bank_forks,
             blockstore.clone(),
             max_complete_transaction_status_slot,
         );
@@ -1986,6 +1988,7 @@ pub(crate) mod tests {
             )
             .0,
             bank,
+            &bank_forks,
             blockstore.clone(),
             blockstore_max_complete_slot,
         );

@@ -292,11 +292,7 @@ impl BankClient {
     ) -> Option<Arc<Bank>> {
         let new_bank =
             Bank::new_from_parent(self.bank.clone(), leader, self.bank.slot().checked_add(by)?);
-        self.bank = bank_forks
-            .write()
-            .unwrap()
-            .insert(new_bank)
-            .clone_without_scheduler();
+        self.bank = bank_forks.write().unwrap().insert(new_bank);
 
         self.set_sysvar_for_tests(&clock::Clock {
             slot: self.bank.slot(),

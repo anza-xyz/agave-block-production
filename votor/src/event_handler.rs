@@ -1075,7 +1075,6 @@ mod tests {
             bank_forks::BankForks,
             bank_forks_controller::{BankForksController, BankForksControllerError},
             genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
-            installed_scheduler_pool::BankWithScheduler,
         },
         solana_streamer::evicting_sender::EvictingSender,
         std::{
@@ -1099,7 +1098,7 @@ mod tests {
         timer_manager: Arc<PlRwLock<TimerManager>>,
         leader_window_info_receiver: Receiver<LeaderWindowInfo>,
         highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
-        drop_bank_receiver: Receiver<Vec<BankWithScheduler>>,
+        drop_bank_receiver: Receiver<Vec<Arc<Bank>>>,
         cluster_info: Arc<ClusterInfo>,
         consensus_metrics_receiver: ConsensusMetricsEventReceiver,
         #[allow(dead_code)] // Keep receiver alive to prevent SenderDisconnected errors
@@ -1119,11 +1118,11 @@ mod tests {
         bank_forks: Arc<RwLock<BankForks>>,
         blockstore: Arc<Blockstore>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
-        drop_bank_sender: Sender<Vec<BankWithScheduler>>,
+        drop_bank_sender: Sender<Vec<Arc<Bank>>>,
     }
 
     impl BankForksController for DirectBankForksController {
-        fn insert_bank(&self, bank: Bank) -> Result<BankWithScheduler, BankForksControllerError> {
+        fn insert_bank(&self, bank: Bank) -> Result<Arc<Bank>, BankForksControllerError> {
             Ok(self.bank_forks.write().unwrap().insert(bank))
         }
 
@@ -1147,11 +1146,6 @@ mod tests {
         }
 
         fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError> {
-            let bank_to_clear = self.bank_forks.read().unwrap().get_with_scheduler(slot);
-            if let Some(bank) = bank_to_clear {
-                let _ = bank.wait_for_completed_scheduler();
-            }
-
             self.bank_forks.write().unwrap().clear_bank(slot, false);
             Ok(())
         }
@@ -2093,10 +2087,7 @@ mod tests {
         }
 
         impl BankForksController for NoopSetRootBankForksController {
-            fn insert_bank(
-                &self,
-                bank: Bank,
-            ) -> Result<BankWithScheduler, BankForksControllerError> {
+            fn insert_bank(&self, bank: Bank) -> Result<Arc<Bank>, BankForksControllerError> {
                 self.inner.insert_bank(bank)
             }
 

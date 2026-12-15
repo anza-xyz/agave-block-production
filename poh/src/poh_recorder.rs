@@ -39,7 +39,6 @@ use {
     solana_runtime::{
         bank::{Bank, BankId},
         block_component_processor::BankFooterError,
-        installed_scheduler_pool::BankWithScheduler,
         transaction_execution::TransactionStatusSenderError,
         validated_reward_certificate::Error as ValidatedRewardCertError,
     },
@@ -152,7 +151,7 @@ impl Record {
 }
 
 pub struct WorkingBank {
-    pub bank: BankWithScheduler,
+    pub bank: Arc<Bank>,
     pub start: Arc<Instant>,
     pub min_tick_height: u64,
     pub max_tick_height: u64,
@@ -486,12 +485,12 @@ impl PohRecorder {
     }
 
     /// Installs a working bank and notifies broadcast that its slot has started.
-    pub fn set_bank_and_send_slot_start(&mut self, bank: BankWithScheduler) -> Result<()> {
+    pub fn set_bank_and_send_slot_start(&mut self, bank: Arc<Bank>) -> Result<()> {
         self.set_bank(bank);
         self.send_recorder_message(RecorderMessage::SlotStart)
     }
 
-    pub fn set_bank(&mut self, bank: BankWithScheduler) {
+    pub fn set_bank(&mut self, bank: Arc<Bank>) {
         assert!(self.working_bank.is_none());
         let working_bank = WorkingBank {
             min_tick_height: bank.tick_height(),
@@ -520,7 +519,7 @@ impl PohRecorder {
         let next_leader_slot = leader_state.next_leader_slot_range();
         drop(leader_state);
         self.shared_leader_state.store(Arc::new(LeaderState::new(
-            Some(working_bank.bank.clone_without_scheduler()),
+            Some(working_bank.bank.clone()),
             tick_height,
             leader_first_tick_height,
             next_leader_slot,
@@ -1065,7 +1064,7 @@ impl PohRecorder {
 
     #[cfg(feature = "dev-context-only-utils")]
     pub fn set_bank_for_test(&mut self, bank: Arc<Bank>) {
-        self.set_bank(BankWithScheduler::new_without_scheduler(bank))
+        self.set_bank(bank)
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -1178,9 +1177,7 @@ fn do_create_test_recorder(
         record_receiver_sender,
     );
 
-    poh_controller
-        .set_bank_sync(BankWithScheduler::new_without_scheduler(bank))
-        .unwrap();
+    poh_controller.set_bank_sync(bank).unwrap();
 
     (
         exit,

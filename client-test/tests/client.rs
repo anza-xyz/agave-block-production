@@ -252,6 +252,7 @@ fn test_block_subscription() {
         )
         .0,
         bank,
+        &bank_forks,
         blockstore.clone(),
         max_complete_transaction_status_slot,
     );

@@ -276,7 +276,6 @@ name = "agave-jemalloc"
 version = "5.0.0-alpha.0"
 dependencies = [
  "log",
- "solana-metrics",
  "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
@@ -293,6 +292,7 @@ dependencies = [
  "agave-snapshots",
  "agave-votor-messages",
  "assert_cmd",
+ "block-verification-stage",
  "chrono",
  "clap 2.34.0",
  "crossbeam-channel",
@@ -357,7 +357,6 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-version",
  "solana-vote",
  "solana-vote-program",
@@ -1321,6 +1320,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "block-verification-stage"
+version = "5.0.0-alpha.0"
+dependencies = [
+ "agave-scheduling-utils",
+ "agave-transaction-view",
+ "ahash 0.8.12",
+ "bytes",
+ "crossbeam-channel",
+ "eager",
+ "log",
+ "shaq",
+ "solana-accounts-db",
+ "solana-clock",
+ "solana-entry",
+ "solana-hash",
+ "solana-measure",
+ "solana-metrics",
+ "solana-pubkey 4.4.0",
+ "solana-runtime",
+ "solana-runtime-transaction",
+ "solana-signature",
+ "solana-svm-timings",
+ "solana-svm-transaction",
+ "solana-transaction",
+ "solana-transaction-error",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6511,6 +6539,7 @@ dependencies = [
  "arrayvec",
  "bincode",
  "bitvec",
+ "block-verification-stage",
  "bytes",
  "chrono",
  "crossbeam-channel",
@@ -6605,8 +6634,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-turbine",
- "solana-unified-scheduler-logic",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -7261,6 +7288,7 @@ dependencies = [
  "agave-worker-pool",
  "anyhow",
  "bitflags 2.13.2",
+ "block-verification-stage",
  "bytes",
  "bzip2",
  "chrono",
@@ -7928,7 +7956,6 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
- "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
  "solana-vote",
@@ -8158,7 +8185,6 @@ dependencies = [
  "solana-transaction-error",
  "solana-transaction-status",
  "solana-transaction-status-client-types",
- "solana-unified-scheduler-logic",
  "solana-version",
  "solana-vote",
  "solana-vote-interface",
@@ -9150,44 +9176,6 @@ dependencies = [
  "solana-net-utils",
  "solana-streamer",
  "solana-transaction-error",
-]
-
-[[package]]
-name = "solana-unified-scheduler-logic"
-version = "5.0.0-alpha.0"
-dependencies = [
- "solana-clock",
- "solana-hash",
- "solana-pubkey 4.4.0",
- "solana-runtime-transaction",
- "solana-svm-transaction",
- "static_assertions",
-]
-
-[[package]]
-name = "solana-unified-scheduler-pool"
-version = "5.0.0-alpha.0"
-dependencies = [
- "agave-jemalloc",
- "agave-wake-channel",
- "crossbeam-channel",
- "crossbeam-queue",
- "crossbeam-utils",
- "dashmap",
- "derive_more 2.1.1",
- "log",
- "scopeguard",
- "solana-clock",
- "solana-cost-model",
- "solana-metrics",
- "solana-pubkey 4.4.0",
- "solana-runtime",
- "solana-runtime-transaction",
- "solana-svm",
- "solana-svm-timings",
- "solana-transaction-error",
- "solana-unified-scheduler-logic",
- "static_assertions",
 ]
 
 [[package]]

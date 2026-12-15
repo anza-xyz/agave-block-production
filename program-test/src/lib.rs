@@ -1450,11 +1450,7 @@ impl ProgramTestContext {
             bank
         } else {
             let warped = Bank::warp_from_parent(bank, leader, pre_warp_slot);
-            self.bank_forks
-                .write()
-                .unwrap()
-                .insert(warped)
-                .clone_without_scheduler()
+            self.bank_forks.write().unwrap().insert(warped)
         };
 
         self.bank_forks.write().unwrap().set_root(

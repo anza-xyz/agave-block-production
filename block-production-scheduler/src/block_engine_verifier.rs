@@ -22,7 +22,7 @@ const THREAD_NAME: &str = "solBlkEngVerify";
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounds how long an exit request waits on an idle input queue.
 const READ_TIMEOUT: Duration = Duration::from_millis(10);
-const MAX_BUNDLE_MEMBERS: usize = 5;
+pub(crate) const MAX_BUNDLE_MEMBERS: usize = 5;
 
 #[derive(Debug)]
 pub(crate) enum VerifiedMessage {

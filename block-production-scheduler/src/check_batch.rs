@@ -19,6 +19,14 @@ pub(super) type RawCheckBatch<'a> =
 pub(super) struct TpuTransactionMeta {
     pub(super) flags: u8,
     pub(super) src_addr: [u8; 16],
+    pub(super) kind: CheckBatchKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum CheckBatchKind {
+    Transaction,
+    Bundle,
 }
 
 /// Sends batches to check workers and tracks those awaiting a response.
@@ -85,6 +93,30 @@ impl CheckQueue {
             sent_packets = sent_packets.saturating_add(count);
         }
         sent_packets
+    }
+
+    pub(super) fn dispatch_bundle<'a>(
+        &mut self,
+        allocator: &'a Allocator,
+        bundle_txs: &mut impl Iterator<Item = (OwnedTransactionPtr<'a>, TpuTransactionMeta)>,
+    ) -> usize {
+        let Some(mut batch) = CheckBatch::allocate(allocator) else {
+            return 0;
+        };
+        for (transaction, metadata) in bundle_txs {
+            if !batch.try_push(transaction, metadata) {
+                return 0;
+            }
+        }
+
+        let Some(count) = batch.try_send(&self.sender) else {
+            return 0;
+        };
+
+        self.outstanding_batches = self.outstanding_batches.wrapping_add(1);
+        self.outstanding_packets = self.outstanding_packets.saturating_add(count);
+
+        count
     }
 
     /// Releases the slot of a batch returned by a check worker.
@@ -192,6 +224,7 @@ mod tests {
         let meta = TpuTransactionMeta {
             flags: 0,
             src_addr: [0; 16],
+            kind: CheckBatchKind::Transaction,
         };
         let mut transactions = (0..2 * MAX_PACKETS_PER_CHECK_BATCH + 1)
             .map(|_| (transaction(&scheduler.allocator), meta));

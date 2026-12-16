@@ -1,5 +1,9 @@
 use {
-    crate::{Scheduler, check_batch::TpuTransactionMeta, progress_tracker::SchedulerState},
+    crate::{
+        Scheduler,
+        check_batch::{CheckBatchKind, TpuTransactionMeta},
+        progress_tracker::SchedulerState,
+    },
     agave_scheduling_utils::transaction_ptr::OwnedTransactionPtr,
     core::{num::NonZeroUsize, time::Duration},
 };
@@ -33,6 +37,7 @@ impl Scheduler {
             let metadata = TpuTransactionMeta {
                 flags: message.flags,
                 src_addr: message.src_addr,
+                kind: CheckBatchKind::Transaction,
             };
             (transaction, metadata)
         });

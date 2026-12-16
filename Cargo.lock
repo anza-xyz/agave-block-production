@@ -119,6 +119,7 @@ dependencies = [
  "slab",
  "solana-clock",
  "solana-hash",
+ "solana-keypair",
  "solana-message",
  "solana-metrics",
  "solana-perf",
@@ -128,7 +129,9 @@ dependencies = [
  "solana-transaction",
  "tempfile",
  "test-case",
+ "thiserror 2.0.21",
  "tikv-jemallocator",
+ "tokio-util 0.7.19",
  "toml 1.1.7+spec-1.1.0",
  "wincode",
 ]

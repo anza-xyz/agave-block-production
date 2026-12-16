@@ -1,7 +1,7 @@
 use {
     super::*,
     crate::{
-        check_batch::{MAX_PACKETS_PER_CHECK_BATCH, TpuTransactionMeta},
+        check_batch::{CheckBatchKind, MAX_PACKETS_PER_CHECK_BATCH, TpuTransactionMeta},
         check_response::{BundlePayload, Payload, TransactionPayload},
         resolved_transaction::ResolvedTransaction,
         tpu_ingress::MAX_TPU_PACKETS_PER_ITERATION,
@@ -177,6 +177,7 @@ pub(super) fn insert(
         metadata: TpuTransactionMeta {
             flags: 0,
             src_addr: [0; 16],
+            kind: CheckBatchKind::Transaction,
         },
     });
     insert_payload(scheduler, priority, cost, payload)

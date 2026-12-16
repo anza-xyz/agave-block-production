@@ -95,6 +95,30 @@ impl CheckQueue {
         sent_packets
     }
 
+    pub(super) fn dispatch_bundle<'a>(
+        &mut self,
+        allocator: &'a Allocator,
+        bundle_txs: &mut impl Iterator<Item = (OwnedTransactionPtr<'a>, TpuTransactionMeta)>,
+    ) -> usize {
+        let Some(mut batch) = CheckBatch::allocate(allocator) else {
+            return 0;
+        };
+        for (transaction, metadata) in bundle_txs {
+            if !batch.try_push(transaction, metadata) {
+                return 0;
+            }
+        }
+
+        let Some(count) = batch.try_send(&self.sender) else {
+            return 0;
+        };
+
+        self.outstanding_batches = self.outstanding_batches.wrapping_add(1);
+        self.outstanding_packets = self.outstanding_packets.saturating_add(count);
+
+        count
+    }
+
     /// Releases the slot of a batch returned by a check worker.
     pub(super) fn complete(&mut self, batch: &RawCheckBatch) {
         self.outstanding_batches = self

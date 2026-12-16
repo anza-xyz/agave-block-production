@@ -1,6 +1,8 @@
 use {
     crate::{
-        Scheduler, block_engine_verifier::VerifiedMessage, check_batch::TpuTransactionMeta,
+        Scheduler,
+        block_engine_verifier::VerifiedMessage,
+        check_batch::{CheckBatchKind, TpuTransactionMeta},
         tpu_ingress::should_accept_packets,
     },
     agave_scheduling_utils::transaction_ptr::{OwnedTransactionPtr, TransactionPtr},
@@ -13,6 +15,7 @@ const MAX_BLOCK_ENGINE_PACKETS_PER_ITERATION: NonZeroUsize = NonZeroUsize::new(2
 const BLOCK_ENGINE_PACKET_META: TpuTransactionMeta = TpuTransactionMeta {
     flags: 0,
     src_addr: [0; 16],
+    kind: CheckBatchKind::Transaction,
 };
 
 impl Scheduler {

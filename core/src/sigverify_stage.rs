@@ -239,6 +239,7 @@ mod tests {
     use {
         super::*,
         crate::banking_channels,
+        agave_transaction_view::transaction_version::TransactionVersion,
         crossbeam_channel::bounded,
         solana_hash::Hash,
         solana_keypair::Keypair,
@@ -248,10 +249,15 @@ mod tests {
             test_tx::test_tx,
         },
         solana_pubkey::Pubkey,
-        solana_runtime::{bank::Bank, genesis_utils::create_genesis_config},
+        solana_runtime::{
+            bank::Bank, genesis_utils::create_genesis_config,
+            test_utils::signed_transaction_with_size,
+        },
+        solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
         solana_signer::Signer,
         solana_system_interface::instruction as system_instruction,
         solana_transaction::versioned::VersionedTransaction,
+        test_case::test_case,
     };
 
     fn test_tx_v1() -> VersionedTransaction {
@@ -398,5 +404,49 @@ mod tests {
 
         drop(packet_s);
         stage.join().unwrap();
+    }
+
+    #[test_case(false; "simd 0742 inactive")]
+    #[test_case(true; "simd 0742 active")]
+    fn test_sigverify_stage_applies_bank_v1_size_limit(simd_0742_active: bool) {
+        let genesis_config = create_genesis_config(1).genesis_config;
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        let feature = agave_feature_set::tx_v1_8k_size_limit_enabled::id();
+        if simd_0742_active {
+            bank.activate_feature(&feature);
+        } else {
+            bank.deactivate_feature(&feature);
+        }
+        let (_bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
+        let (packet_s, packet_r) = agave_wake_channel::bounded(1024);
+        let (verified_s, verified_r) = banking_channels::channel_for_test();
+        let (forward_stage_s, _forward_stage_r) = bounded(1024);
+        let stage = SigVerifyStage::new(
+            packet_r,
+            verified_s,
+            forward_stage_s,
+            NonZeroUsize::new(1).unwrap(),
+            false,
+            sharable_banks,
+            None,
+        );
+
+        let tx = signed_transaction_with_size(
+            TransactionVersion::V1,
+            MAX_V1_TRANSACTION_SIZE + 1,
+            &Keypair::new(),
+            Pubkey::new_unique(),
+            Hash::new_unique(),
+        );
+        let tx_bytes = wincode::serialize(&tx).unwrap();
+        let mut bytes_batch = BytesPacketBatch::with_capacity(1);
+        bytes_batch.push(BytesPacket::from_bytes(None, tx_bytes));
+        packet_s.send(PacketBatch::from(bytes_batch)).unwrap();
+        drop(packet_s);
+        stage.join().unwrap();
+
+        let forwarded = verified_r.try_recv().is_ok();
+        assert_eq!(forwarded, simd_0742_active);
     }
 }

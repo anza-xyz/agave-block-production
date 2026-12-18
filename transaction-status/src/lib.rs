@@ -12,9 +12,9 @@ pub use {
         TransactionStatus, TransactionStatusMeta, TransactionTokenBalance, UiAccountsList,
         UiAddressTableLookup, UiCompiledInstruction, UiConfirmedBlock, UiInnerInstructions,
         UiInstruction, UiLoadedAddresses, UiMessage, UiParsedInstruction, UiParsedMessage,
-        UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiTransaction,
-        UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
-        UiTransactionTokenBalance, option_serializer,
+        UiPartiallyDecodedInstruction, UiRawMessage, UiReturnDataEncoding, UiSignature,
+        UiTransaction, UiTransactionEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
+        UiTransactionTokenBalance, encode_transaction_id, option_serializer,
     },
 };
 use {
@@ -335,7 +335,7 @@ impl ConfirmedBlock {
         encoding: UiTransactionEncoding,
         options: BlockEncodingOptions,
     ) -> Result<UiConfirmedBlock, EncodeError> {
-        let (transactions, signatures) = match options.transaction_details {
+        let (transactions, signatures, transaction_ids) = match options.transaction_details {
             TransactionDetails::Full => (
                 Some(
                     self.transactions
@@ -350,6 +350,7 @@ impl ConfirmedBlock {
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 None,
+                None,
             ),
             TransactionDetails::Signatures => (
                 None,
@@ -359,8 +360,19 @@ impl ConfirmedBlock {
                         .map(|tx_with_meta| tx_with_meta.transaction_signature().to_string())
                         .collect(),
                 ),
+                None,
             ),
-            TransactionDetails::None => (None, None),
+            TransactionDetails::Ids => (
+                None,
+                None,
+                Some(
+                    self.transactions
+                        .into_iter()
+                        .map(|tx| encode_transaction_id(&tx.transaction_signature()))
+                        .collect(),
+                ),
+            ),
+            TransactionDetails::None => (None, None, None),
             TransactionDetails::Accounts => (
                 Some(
                     self.transactions
@@ -374,6 +386,7 @@ impl ConfirmedBlock {
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 None,
+                None,
             ),
         };
         Ok(UiConfirmedBlock {
@@ -382,6 +395,7 @@ impl ConfirmedBlock {
             parent_slot: self.parent_slot,
             transactions,
             signatures,
+            transaction_ids,
             rewards: if options.show_rewards {
                 Some(self.rewards)
             } else {
@@ -443,12 +457,12 @@ impl TransactionWithStatusMeta {
         }
     }
 
-    pub fn transaction_signature(&self) -> &Signature {
+    pub fn transaction_signature(&self) -> Signature {
         match self {
-            Self::MissingMetadata(transaction) => &transaction.signatures[0],
-            Self::Complete(VersionedTransactionWithStatusMeta { transaction, .. }) => {
-                &transaction.signatures[0]
-            }
+            Self::MissingMetadata(transaction) => transaction.signatures[0],
+            Self::Complete(VersionedTransactionWithStatusMeta { transaction, .. }) => transaction
+                .index_key()
+                .expect("committed transaction has an index key"),
         }
     }
 
@@ -461,6 +475,7 @@ impl TransactionWithStatusMeta {
         match self {
             Self::MissingMetadata(ref transaction) => Ok(EncodedTransactionWithStatusMeta {
                 version: None,
+                transaction_id: transaction.signatures.first().map(encode_transaction_id),
                 transaction: transaction.encode(encoding),
                 meta: None,
             }),
@@ -485,6 +500,7 @@ impl TransactionWithStatusMeta {
         match self {
             Self::MissingMetadata(ref transaction) => Ok(EncodedTransactionWithStatusMeta {
                 version: None,
+                transaction_id: None,
                 transaction: transaction.build_json_accounts(),
                 meta: None,
             }),
@@ -529,6 +545,10 @@ impl VersionedTransactionWithStatusMeta {
         let version = self.validate_version(max_supported_transaction_version)?;
 
         Ok(EncodedTransactionWithStatusMeta {
+            transaction_id: self
+                .transaction
+                .index_key()
+                .map(|key| encode_transaction_id(&key)),
             transaction: self.transaction.encode_with_meta(encoding, &self.meta),
             meta: Some(match encoding {
                 UiTransactionEncoding::JsonParsed => parse_ui_transaction_status_meta(
@@ -573,17 +593,15 @@ impl VersionedTransactionWithStatusMeta {
                 );
                 parse_v0_message_accounts(&loaded_message)
             }
-            VersionedMessage::V1(message) => parse_v1_message_accounts(message),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                parse_v1_message_accounts(message)
+            }
         };
 
         Ok(EncodedTransactionWithStatusMeta {
+            transaction_id: None,
             transaction: EncodedTransaction::Accounts(UiAccountsList {
-                signatures: self
-                    .transaction
-                    .signatures
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
+                signatures: UiSignature::encode_signatures(&self.transaction),
                 account_keys,
             }),
             meta: Some(build_simple_ui_transaction_status_meta(
@@ -653,11 +671,11 @@ impl EncodableWithMeta for VersionedTransaction {
                 TransactionBinaryEncoding::Base64,
             ),
             UiTransactionEncoding::Json => EncodedTransaction::Json(UiTransaction {
-                signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                signatures: UiSignature::encode_signatures(self),
                 message: UiMessage::Raw(UiRawMessage::from(&self.message)),
             }),
             UiTransactionEncoding::JsonParsed => EncodedTransaction::Json(UiTransaction {
-                signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                signatures: UiSignature::encode_signatures(self),
                 message: match &self.message {
                     VersionedMessage::Legacy(message) => {
                         message.encode(UiTransactionEncoding::JsonParsed)
@@ -665,7 +683,7 @@ impl EncodableWithMeta for VersionedTransaction {
                     VersionedMessage::V0(message) => {
                         message.encode_with_meta(UiTransactionEncoding::JsonParsed, meta)
                     }
-                    VersionedMessage::V1(message) => {
+                    VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
                         message.encode(UiTransactionEncoding::JsonParsed)
                     }
                 },
@@ -691,7 +709,7 @@ impl Encodable for VersionedTransaction {
             ),
             UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => {
                 EncodedTransaction::Json(UiTransaction {
-                    signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                    signatures: UiSignature::encode_signatures(self),
                     message: match &self.message {
                         VersionedMessage::Legacy(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
@@ -699,7 +717,7 @@ impl Encodable for VersionedTransaction {
                         VersionedMessage::V0(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
-                        VersionedMessage::V1(message) => {
+                        VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
                         }
                     },
@@ -726,7 +744,11 @@ impl Encodable for Transaction {
             ),
             UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed => {
                 EncodedTransaction::Json(UiTransaction {
-                    signatures: self.signatures.iter().map(ToString::to_string).collect(),
+                    signatures: self
+                        .signatures
+                        .iter()
+                        .map(|sig| UiSignature::Legacy(sig.to_string()))
+                        .collect(),
                     message: self.message.encode(encoding),
                 })
             }
@@ -738,7 +760,11 @@ impl JsonAccounts for Transaction {
     type Encoded = EncodedTransaction;
     fn build_json_accounts(&self) -> Self::Encoded {
         EncodedTransaction::Accounts(UiAccountsList {
-            signatures: self.signatures.iter().map(ToString::to_string).collect(),
+            signatures: self
+                .signatures
+                .iter()
+                .map(|sig| UiSignature::Legacy(sig.to_string()))
+                .collect(),
             account_keys: parse_legacy_message_accounts(&self.message),
         })
     }
@@ -963,6 +989,28 @@ mod test {
     }
 
     #[test]
+    fn test_transaction_id_without_metadata() {
+        let signature = Signature::from([2u8; 64]);
+        let tx = TransactionWithStatusMeta::MissingMetadata(Transaction {
+            signatures: vec![signature],
+            ..Transaction::default()
+        });
+        let full = tx
+            .clone()
+            .encode(UiTransactionEncoding::Json, None, false)
+            .unwrap();
+        assert_eq!(full.transaction_id, Some("02".repeat(64)));
+
+        let accounts = tx.build_json_accounts(None, false).unwrap();
+        assert!(
+            serde_json::to_value(accounts)
+                .unwrap()
+                .get("transactionId")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_confirmed_transaction_with_status_meta_encode() {
         use solana_transaction::versioned::VersionedTransaction;
 
@@ -982,7 +1030,7 @@ mod test {
         };
 
         let tx = VersionedTransaction {
-            signatures: vec![solana_signature::Signature::from([1u8; 64])],
+            signatures: vec![solana_signature::Signature::from([1u8; 64])].into(),
             message: solana_message::VersionedMessage::V0(message),
         };
 
@@ -1017,9 +1065,40 @@ mod test {
             .encode(UiTransactionEncoding::Base64, Some(0))
             .unwrap();
 
+        assert_eq!(
+            serde_json::to_value(&encoded).unwrap()["transactionId"],
+            "01".repeat(64)
+        );
         assert_eq!(encoded.slot, 42);
         assert_eq!(encoded.block_time, Some(1234567890));
         assert_eq!(encoded.transaction_index, Some(7));
+    }
+
+    #[test]
+    fn test_json_ed25519_signature_encoding() {
+        let signature = Signature::from([0xab; 64]);
+        for (message, expected) in [
+            (
+                VersionedMessage::V1(solana_message::v1::Message::default()),
+                UiSignature::Legacy(signature.to_string()),
+            ),
+            (
+                VersionedMessage::V2(solana_message::v1::Message::default()),
+                UiSignature::Ed25519 {
+                    signature: "ab".repeat(64),
+                },
+            ),
+        ] {
+            let transaction = VersionedTransaction {
+                signatures: vec![signature].into(),
+                message,
+            };
+            let EncodedTransaction::Json(encoded) = transaction.encode(UiTransactionEncoding::Json)
+            else {
+                panic!("expected JSON output");
+            };
+            assert_eq!(encoded.signatures, [expected]);
+        }
     }
 
     #[test]
@@ -1039,7 +1118,7 @@ mod test {
             vec![],
         );
         let transaction = VersionedTransaction {
-            signatures: vec![solana_signature::Signature::default()],
+            signatures: vec![solana_signature::Signature::default()].into(),
             message: solana_message::VersionedMessage::V1(message),
         };
 

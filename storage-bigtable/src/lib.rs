@@ -157,7 +157,7 @@ fn key_to_slot(key: &str) -> Option<Slot> {
     feature = "stable-abi",
     derive(StableAbi, StableAbiSample, PartialEq),
     frozen_abi(
-        abi_digest = "8mtdxbe7kZ8oZi2HP3QFS2nXaT9maB4q2Msdx4AfiDRc",
+        abi_digest = "D8zwrUEBCJd5QbXLzK58vHKsV3Q7uuBssmyYLCca2BYd",
         abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
@@ -242,12 +242,22 @@ struct StoredConfirmedBlockTransaction {
 fn sample_legacy_or_v0_transaction(
     rng: &mut (impl solana_frozen_abi::rand::RngCore + ?Sized),
 ) -> VersionedTransaction {
-    use solana_frozen_abi::stable_abi::StableAbi;
-    loop {
-        let transaction = VersionedTransaction::random(rng);
-        if !matches!(transaction.message, solana_message::VersionedMessage::V1(_)) {
-            return transaction;
-        }
+    use {
+        solana_frozen_abi::{rand::Rng, stable_abi::StableAbi},
+        solana_message::{MESSAGE_VERSION_PREFIX, Message, VersionedMessage, v0},
+    };
+
+    // Sample directly so new SDK transaction versions cannot change the historical digest.
+    let message = if rng.random() {
+        let mut message = Message::random(rng);
+        message.header.num_required_signatures &= !MESSAGE_VERSION_PREFIX;
+        VersionedMessage::Legacy(message)
+    } else {
+        VersionedMessage::V0(v0::Message::random(rng))
+    };
+    VersionedTransaction {
+        signatures: <Vec<Signature> as StableAbi>::random(rng).into(),
+        message,
     }
 }
 
@@ -889,7 +899,7 @@ impl LedgerStorage {
                 Ok(None)
             }
             Some(tx_with_meta) => {
-                if tx_with_meta.transaction_signature() != signature {
+                if tx_with_meta.transaction_signature() != *signature {
                     warn!("Transaction info or confirmed block for {signature} is corrupt");
                     Ok(None)
                 } else {
@@ -1131,7 +1141,9 @@ impl LedgerStorage {
             let VersionedTransactionWithStatusMeta { meta, transaction } = transaction_with_meta;
             let err = meta.status.clone().err();
             let index = index as u32;
-            let signature = transaction.signatures[0];
+            let signature = transaction
+                .index_key()
+                .expect("committed transaction has an index key");
             let memo = extract_and_fmt_memos(transaction_with_meta);
 
             for address in transaction_with_meta.account_keys().iter() {
@@ -1315,7 +1327,9 @@ impl LedgerStorage {
                 }
                 TransactionWithStatusMeta::Complete(tx_with_meta) => {
                     let VersionedTransactionWithStatusMeta { transaction, meta } = tx_with_meta;
-                    let signature = transaction.signatures[0];
+                    let signature = transaction
+                        .index_key()
+                        .expect("committed transaction has an index key");
                     let index = index as u32;
                     let err = meta.status.clone().err();
 

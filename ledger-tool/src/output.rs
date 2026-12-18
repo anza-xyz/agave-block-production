@@ -37,6 +37,7 @@ use {
         BlockEncodingOptions, ConfirmedBlock, Encodable, EncodedConfirmedBlock,
         EncodedTransactionWithStatusMeta, EntrySummary, Rewards, TransactionDetails,
         UiTransactionEncoding, VersionedConfirmedBlock, VersionedTransactionWithStatusMeta,
+        encode_transaction_id,
     },
     std::{
         cell::RefCell,
@@ -748,7 +749,7 @@ pub(crate) fn encode_confirmed_block(
         BlockEncodingOptions {
             transaction_details: TransactionDetails::Full,
             show_rewards: true,
-            max_supported_transaction_version: Some(1),
+            max_supported_transaction_version: Some(2),
         },
     )?;
 
@@ -761,6 +762,9 @@ fn encode_versioned_transactions(block: BlockWithoutMetadata) -> EncodedConfirme
         .transactions
         .into_iter()
         .map(|transaction| EncodedTransactionWithStatusMeta {
+            transaction_id: transaction
+                .index_key()
+                .map(|key| encode_transaction_id(&key)),
             transaction: transaction.encode(UiTransactionEncoding::Base64),
             meta: None,
             version: None,

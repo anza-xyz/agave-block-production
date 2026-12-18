@@ -3726,11 +3726,10 @@ impl Bank {
                 }
 
                 if self.store_transaction_signatures_in_status_cache {
-                    // Add the transaction signature to the status cache so that transaction
-                    // status can be queried by transaction signature over RPC.
+                    // Support RPC status lookups independently of replay protection.
                     status_cache.insert(
                         tx.recent_blockhash(),
-                        tx.signature(),
+                        tx.index_key(),
                         self.slot(),
                         processed_tx.status(),
                     );
@@ -4376,7 +4375,7 @@ impl Bank {
         if store {
             Some((
                 TransactionLogInfo {
-                    signature: *transaction.signature(),
+                    signature: transaction.index_key(),
                     result: execution_details.status.clone(),
                     log_messages: log_messages.clone(),
                 },
@@ -5543,13 +5542,20 @@ impl Bank {
     }
 
     /// Maximum serialized size of a transaction with `version` at this bank.
-    pub fn max_transaction_size(&self, version: TransactionVersion) -> usize {
+    pub fn max_transaction_size(&self, version: TransactionVersion) -> Result<usize> {
+        let features = self.feature_set.snapshot();
         match version {
-            TransactionVersion::Legacy | TransactionVersion::V0 => PACKET_DATA_SIZE,
-            TransactionVersion::V1 if self.feature_set.snapshot().increase_tx_v1_size_limit => {
-                MAX_V1_TRANSACTION_SIZE_SIMD_0742
+            TransactionVersion::Legacy | TransactionVersion::V0 => Ok(PACKET_DATA_SIZE),
+            TransactionVersion::V2 if !features.enable_tx_v2 => {
+                Err(TransactionError::UnsupportedVersion)
             }
-            TransactionVersion::V1 => MAX_V1_TRANSACTION_SIZE,
+            TransactionVersion::V1 | TransactionVersion::V2 => {
+                Ok(if features.increase_tx_v1_size_limit {
+                    MAX_V1_TRANSACTION_SIZE_SIMD_0742
+                } else {
+                    MAX_V1_TRANSACTION_SIZE
+                })
+            }
         }
     }
 
@@ -5562,7 +5568,7 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
-        let max_transaction_size = self.max_transaction_size(tx.version());
+        let max_transaction_size = self.max_transaction_size(tx.version())?;
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
@@ -5604,7 +5610,9 @@ impl Bank {
         view: &SanitizedTransactionView<D>,
     ) -> std::result::Result<(Option<LoadedAddresses>, Slot), AddressLoaderError> {
         match view.version() {
-            TransactionVersion::Legacy | TransactionVersion::V1 => Ok((None, u64::MAX)),
+            TransactionVersion::Legacy | TransactionVersion::V1 | TransactionVersion::V2 => {
+                Ok((None, u64::MAX))
+            }
             TransactionVersion::V0 => self
                 .load_addresses_from_ref(view.address_table_lookup_iter())
                 .map(|(loaded_addresses, deactivation_slot)| {

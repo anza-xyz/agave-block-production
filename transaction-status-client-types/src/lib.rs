@@ -22,11 +22,12 @@ use {
     solana_reward_info::RewardType,
     solana_signature::Signature,
     solana_transaction::{
-        SchemaRead, SchemaWrite,
+        SchemaRead, SchemaWrite, txid,
         versioned::{TransactionVersion, VersionedTransaction},
     },
     solana_transaction_context::transaction::TransactionReturnData,
     solana_transaction_error::{TransactionError, TransactionResult},
+    solana_typed_signature::SignatureScheme,
     thiserror::Error,
 };
 pub mod base58;
@@ -75,6 +76,8 @@ pub enum TransactionDetails {
     Signatures,
     None,
     Accounts,
+    /// Return only the transaction lookup IDs in block order.
+    Ids,
 }
 
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
@@ -111,6 +114,9 @@ pub struct UiConfirmedBlock {
     pub transactions: Option<Vec<EncodedTransactionWithStatusMeta>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signatures: Option<Vec<String>>,
+    /// The same hex IDs as `transactionId` in full responses, in block order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewards: Option<Rewards>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,11 +125,58 @@ pub struct UiConfirmedBlock {
     pub block_height: Option<u64>,
 }
 
+/// Pre-v2 signatures are base58 strings. V2 signature and public key bytes are lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "scheme",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum UiSignature {
+    Ed25519 {
+        signature: String,
+    },
+    MlDsa44 {
+        signature: String,
+        public_key: String,
+        bump: u8,
+    },
+    #[serde(untagged)]
+    Legacy(String),
+}
+
+impl UiSignature {
+    pub fn encode_signatures(transaction: &VersionedTransaction) -> Vec<Self> {
+        if !matches!(transaction.message, solana_message::VersionedMessage::V2(_)) {
+            return transaction
+                .signatures
+                .iter()
+                .map(|sig| Self::Legacy(sig.to_string()))
+                .collect();
+        }
+        transaction
+            .signatures
+            .iter()
+            .map(|sig| {
+                let signature = hex::encode(sig.signature());
+                match sig.scheme() {
+                    SignatureScheme::Ed25519 => Self::Ed25519 { signature },
+                    SignatureScheme::MlDsa44 => Self::MlDsa44 {
+                        signature,
+                        public_key: hex::encode(sig.public_key()),
+                        bump: sig.bump(),
+                    },
+                }
+            })
+            .collect()
+    }
+}
+
 /// A duplicate representation of a Transaction for pretty JSON serialization
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiTransaction {
-    pub signatures: Vec<String>,
+    pub signatures: Vec<UiSignature>,
     pub message: UiMessage,
 }
 
@@ -195,9 +248,17 @@ impl EncodedTransaction {
     }
 }
 
+/// Encode an RPC lookup key without exposing the padding used by v2 indexes.
+pub fn encode_transaction_id(key: &Signature) -> String {
+    txid::from_index_key(key).map_or_else(|| hex::encode(key.as_ref()), |id| txid::to_hex(&id))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncodedTransactionWithStatusMeta {
+    /// Lowercase hex of the first signature before v2 (128 characters) or the v2 message hash (64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
     pub transaction: EncodedTransaction,
     pub meta: Option<UiTransactionStatusMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,7 +617,7 @@ impl From<TransactionTokenBalance> for UiTransactionTokenBalance {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiAccountsList {
-    pub signatures: Vec<String>,
+    pub signatures: Vec<UiSignature>,
     pub account_keys: Vec<ParsedAccount>,
 }
 
@@ -580,7 +641,9 @@ impl From<&solana_message::VersionedMessage> for UiRawMessage {
         match versioned {
             VersionedMessage::Legacy(message) => UiRawMessage::from(message),
             VersionedMessage::V0(message) => UiRawMessage::from(message),
-            VersionedMessage::V1(message) => UiRawMessage::from(message),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message) => {
+                UiRawMessage::from(message)
+            }
         }
     }
 }
@@ -910,7 +973,7 @@ mod test {
     #[test]
     fn test_decode_v1_wire_transaction() {
         let transaction = VersionedTransaction {
-            signatures: vec![solana_signature::Signature::default()],
+            signatures: vec![solana_signature::Signature::default()].into(),
             message: solana_message::VersionedMessage::V1(solana_message::v1::Message::new(
                 solana_message::MessageHeader {
                     num_required_signatures: 1,

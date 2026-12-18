@@ -360,8 +360,7 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "10.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fa8b40a3761cd849cfe800c59f6413cbb22dcaf506bf3495f6f67acd3a125f"
+source = "git+https://github.com/blueshift-gg/agave-sdk?rev=c166a83aac9916df582248527c81256b0e2aec05#c166a83aac9916df582248527c81256b0e2aec05"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -372,6 +371,7 @@ dependencies = [
  "solana-signature",
  "solana-svm-transaction",
  "solana-transaction",
+ "solana-typed-signature",
 ]
 
 [[package]]
@@ -1808,9 +1808,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.6"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe3e9d21d39e6f39ff46e03d5b621424f88ee23d8a1672c6bfc9ccc7f2da4f6a"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2872,6 +2872,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -3832,6 +3833,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "shake",
+ "signature 3.0.0",
+]
+
+[[package]]
 name = "mockall"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3876,6 +3891,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
 ]
 
 [[package]]
@@ -6541,8 +6567,6 @@ dependencies = [
  "log",
  "num_cpus",
  "rayon",
- "smallvec",
- "solana-address 2.9.1",
  "solana-bls-signatures",
  "solana-clock",
  "solana-cost-model",
@@ -6553,9 +6577,9 @@ dependencies = [
  "solana-perf",
  "solana-runtime-transaction",
  "solana-sha256-hasher",
- "solana-signature",
  "solana-transaction",
  "solana-transaction-error",
+ "solana-typed-signature",
  "thiserror 2.0.21",
  "wincode",
 ]
@@ -7208,8 +7232,7 @@ dependencies = [
 [[package]]
 name = "solana-message"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e850dc12128011de32eaee7628faf59d94d6366ffa25a986714d8449eed65ac5"
+source = "git+https://github.com/blueshift-gg/solana-sdk?rev=68650ae75301f169e060698457594c9339b1bb4f#68650ae75301f169e060698457594c9339b1bb4f"
 dependencies = [
  "blake3",
  "serde",
@@ -7367,12 +7390,12 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
  "solana-short-vec",
- "solana-signature",
  "solana-signer",
  "solana-system-interface",
  "solana-system-transaction",
  "solana-time-utils",
  "solana-transaction",
+ "solana-typed-signature",
  "solana-vote-program",
  "wincode",
 ]
@@ -7680,6 +7703,7 @@ dependencies = [
  "bs58",
  "crossbeam-channel",
  "dashmap",
+ "hex",
  "itertools 0.15.0",
  "jsonrpc-core",
  "jsonrpc-core-client",
@@ -7984,6 +8008,7 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-typed-signature",
  "wincode",
 ]
 
@@ -8947,6 +8972,8 @@ version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ea8b3e375e6191ceafca9ca916c395d445caa9c42f13d83d8ee0419944896b0"
 dependencies = [
+ "bytemuck",
+ "bytemuck_derive",
  "five8",
  "serde",
  "serde-big-array",
@@ -9118,6 +9145,7 @@ dependencies = [
  "solana-transaction-context",
  "solana-transaction-error",
  "solana-transaction-status",
+ "solana-typed-signature",
  "thiserror 2.0.21",
  "tonic-prost-build",
  "wincode",
@@ -9247,15 +9275,14 @@ dependencies = [
 [[package]]
 name = "solana-svm-transaction"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd7d666492c0930df25d2def2be8e84a5fcd7a65b5ec36f4247f6add6b71ef8b"
+source = "git+https://github.com/blueshift-gg/solana-sdk?rev=68650ae75301f169e060698457594c9339b1bb4f#68650ae75301f169e060698457594c9339b1bb4f"
 dependencies = [
  "solana-hash",
  "solana-message",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
- "solana-signature",
  "solana-transaction",
+ "solana-typed-signature",
 ]
 
 [[package]]
@@ -9512,8 +9539,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
+source = "git+https://github.com/blueshift-gg/solana-sdk?rev=68650ae75301f169e060698457594c9339b1bb4f#68650ae75301f169e060698457594c9339b1bb4f"
 dependencies = [
  "serde",
  "serde_derive",
@@ -9528,6 +9554,7 @@ dependencies = [
  "solana-signature",
  "solana-signer",
  "solana-transaction-error",
+ "solana-typed-signature",
  "wincode",
 ]
 
@@ -9609,6 +9636,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "base64 0.23.1",
  "bs58",
+ "hex",
  "serde",
  "serde_json",
  "solana-account-decoder-client-types",
@@ -9621,6 +9649,7 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-context",
  "solana-transaction-error",
+ "solana-typed-signature",
  "thiserror 2.0.21",
  "wincode",
 ]
@@ -9670,6 +9699,21 @@ dependencies = [
  "solana-transaction-error",
  "thiserror 2.0.21",
  "wincode",
+]
+
+[[package]]
+name = "solana-typed-signature"
+version = "0.1.0"
+source = "git+https://github.com/blueshift-gg/solana-sdk?rev=68650ae75301f169e060698457594c9339b1bb4f#68650ae75301f169e060698457594c9339b1bb4f"
+dependencies = [
+ "bs58",
+ "bytemuck",
+ "ml-dsa",
+ "solana-address 2.9.1",
+ "solana-sdk-ids",
+ "solana-sha256-hasher",
+ "solana-signature",
+ "solana-signer",
 ]
 
 [[package]]

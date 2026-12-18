@@ -77,7 +77,7 @@ use {
     solana_signer::Signer,
     solana_storage_bigtable::Error as StorageError,
     solana_svm_transaction::svm_message::SVMStaticMessage,
-    solana_transaction::sanitized::MessageHash,
+    solana_transaction::{sanitized::MessageHash, txid},
     solana_transaction_error::TransactionError,
     solana_transaction_status::{
         BlockEncodingOptions, ConfirmedBlock, ConfirmedTransactionStatusWithSignature,
@@ -1930,7 +1930,7 @@ impl JsonRpcRequestProcessor {
                             Ok(_) => {}
                             Err(StorageError::SignatureNotFound(not_found_signature)) => {
                                 return Err(RpcCustomError::FilterTransactionNotFound {
-                                    signature: not_found_signature.to_string(),
+                                    signature: txid::display_index_key(&not_found_signature),
                                 }
                                 .into());
                             }
@@ -1998,7 +1998,7 @@ impl JsonRpcRequestProcessor {
                         // bigtable_before is checked above
                         // SignatureNotFound means the blockstore before was not found, or the until signature was never found.
                         return Err(RpcCustomError::FilterTransactionNotFound {
-                            signature: not_found_signature.to_string(),
+                            signature: txid::display_index_key(&not_found_signature),
                         }
                         .into());
                     }
@@ -2012,13 +2012,13 @@ impl JsonRpcRequestProcessor {
                 // Return an error to the user if either before/until were provided but not found.
                 if !found_before && let Some(signature) = before {
                     return Err(RpcCustomError::FilterTransactionNotFound {
-                        signature: signature.to_string(),
+                        signature: txid::display_index_key(&signature),
                     }
                     .into());
                 }
                 if !found_until && let Some(signature) = until {
                     return Err(RpcCustomError::FilterTransactionNotFound {
-                        signature: signature.to_string(),
+                        signature: txid::display_index_key(&signature),
                     }
                     .into());
                 }
@@ -2203,7 +2203,16 @@ fn verify_hash(input: &str) -> Result<Hash> {
         .map_err(|e| Error::invalid_params(format!("Invalid param: {e:?}")))
 }
 
-fn verify_signature(input: &str) -> Result<Signature> {
+pub(crate) fn parse_index_key(input: &str) -> Result<Signature> {
+    if input.len() == 2 * solana_signature::SIGNATURE_BYTES {
+        let mut bytes = [0; solana_signature::SIGNATURE_BYTES];
+        hex::decode_to_slice(input, &mut bytes)
+            .map_err(|_| Error::invalid_params("Invalid hex signature"))?;
+        return Ok(Signature::from(bytes));
+    }
+    if let Some(id) = txid::from_hex(input) {
+        return Ok(txid::index_key(&id));
+    }
     input
         .parse()
         .map_err(|e| Error::invalid_params(format!("Invalid param: {e:?}")))
@@ -2216,10 +2225,8 @@ fn verify_and_parse_signatures_for_address_params(
     limit: Option<usize>,
 ) -> Result<(Pubkey, Option<Signature>, Option<Signature>, usize)> {
     let address = verify_pubkey(&address)?;
-    let before = before
-        .map(|ref before| verify_signature(before))
-        .transpose()?;
-    let until = until.map(|ref until| verify_signature(until)).transpose()?;
+    let before = before.as_deref().map(parse_index_key).transpose()?;
+    let until = until.as_deref().map(parse_index_key).transpose()?;
     let limit = limit.unwrap_or(MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT);
 
     if limit == 0 || limit > MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT {
@@ -2331,7 +2338,7 @@ fn _send_transaction(
         .send(transaction_info)
         .unwrap_or_else(|err| warn!("Failed to enqueue transaction: {err}"));
 
-    Ok(signature.to_string())
+    Ok(txid::display_index_key(&signature))
 }
 
 // Minimal RPC interface that known validators are expected to provide
@@ -2976,8 +2983,10 @@ pub mod rpc_full {
     use {
         super::*,
         agave_transaction_view::message_view::SanitizedMessageView,
-        solana_runtime_transaction::transaction_meta::TransactionMeta,
-        solana_svm_transaction::{svm_message::SVMMessage, svm_transaction::SVMStaticTransaction},
+        solana_runtime_transaction::{
+            transaction_meta::TransactionMeta, transaction_with_meta::StaticTransactionWithMeta,
+        },
+        solana_svm_transaction::svm_message::SVMMessage,
         solana_transaction_status::{
             UiInnerInstructions, UiLoadedAddresses, parse_ui_inner_instructions,
         },
@@ -3241,7 +3250,7 @@ pub mod rpc_full {
             }
             let mut signatures: Vec<Signature> = vec![];
             for signature_str in signature_strs {
-                match verify_signature(&signature_str) {
+                match parse_index_key(&signature_str) {
                     Ok(signature) => {
                         signatures.push(signature);
                     }
@@ -3357,7 +3366,7 @@ pub mod rpc_full {
             let transaction = resolve_transaction_view(sanitized_transaction_view, preflight_bank)?;
             let blockhash = *transaction.recent_blockhash();
             let message_hash = *transaction.message_hash();
-            let signature = *transaction.signature();
+            let signature = transaction.index_key();
 
             let mut last_valid_block_height = preflight_bank
                 .get_blockhash_last_valid_block_height(&blockhash)
@@ -3694,7 +3703,7 @@ pub mod rpc_full {
             config: Option<RpcEncodingConfigWrapper<RpcTransactionConfig>>,
         ) -> BoxFuture<Result<Option<EncodedConfirmedTransactionWithStatusMeta>>> {
             debug!("get_transaction rpc request received: {signature_str:?}");
-            let signature = verify_signature(&signature_str);
+            let signature = parse_index_key(&signature_str);
             if let Err(err) = signature {
                 return Box::pin(future::err(err));
             }
@@ -3930,7 +3939,9 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
     bank: &Bank,
 ) -> Result<RuntimeTransaction<ResolvedTransactionView<D>>> {
     let size = transaction.data().len();
-    let max_size = bank.max_transaction_size(transaction.version());
+    let max_size = bank
+        .max_transaction_size(transaction.version())
+        .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))?;
     if size > max_size {
         return Err(Error::invalid_params(format!(
             "decoded data too large: {size} bytes (max: {max_size} bytes)"
@@ -4131,7 +4142,7 @@ pub mod tests {
         solana_transaction_error::TransactionError,
         solana_transaction_status::{
             EncodedConfirmedBlock, EncodedTransaction, EncodedTransactionWithStatusMeta,
-            RewardsAndNumPartitions, TransactionDetails, TransactionStatusMeta,
+            RewardsAndNumPartitions, TransactionDetails, TransactionStatusMeta, UiSignature,
         },
         solana_vote_interface::state::VoteStateV4,
         solana_vote_program::vote_state::{
@@ -4511,10 +4522,10 @@ pub mod tests {
             let mut signatures = Vec::new();
             let legacy_tx =
                 VersionedTransaction::try_new(legacy_message, &[&self.mint_keypair]).unwrap();
-            signatures.push(legacy_tx.signatures[0]);
+            signatures.push(legacy_tx.index_key().unwrap());
             let version_0_tx =
                 VersionedTransaction::try_new(version_0_message, &[&self.mint_keypair]).unwrap();
-            signatures.push(version_0_tx.signatures[0]);
+            signatures.push(version_0_tx.index_key().unwrap());
             let entry1 = next_versioned_entry(&recent_blockhash, 1, vec![legacy_tx]);
             let entry2 = next_versioned_entry(&entry1.hash, 1, vec![version_0_tx]);
             let entries = vec![entry1, entry2];
@@ -7154,6 +7165,210 @@ pub mod tests {
     }
 
     #[test]
+    fn test_rpc_v2_transaction() {
+        let mut rpc = RpcHandler::start();
+        rpc.meta.config.skip_preflight_health_check = true;
+        let (sender, receiver) = unbounded();
+        rpc.meta.transaction_sender = sender;
+        let root = rpc.working_bank();
+        let payer = solana_ml_dsa_keypair::MlDsa44Keypair::from_seed(&[7; 32]);
+        let recipient = Pubkey::new_unique();
+        let amount = root.get_minimum_balance_for_rent_exemption(0);
+        root.transfer(
+            amount + 2 * TEST_SIGNATURE_FEE,
+            &rpc.mint_keypair,
+            &payer.address(),
+        )
+        .unwrap();
+        root.freeze();
+
+        let message = v1::Message::try_compile_with_config(
+            &payer.address(),
+            &[system_instruction::transfer(
+                &rpc.mint_keypair.pubkey(),
+                &recipient,
+                amount,
+            )],
+            root.last_blockhash(),
+            v1::TransactionConfig::empty()
+                .with_compute_unit_limit(10_000)
+                .with_loaded_accounts_data_size_limit(64 * 1024),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new_typed(
+            VersionedMessage::V2(message),
+            &[&payer, &rpc.mint_keypair],
+        )
+        .unwrap();
+        let wire = wincode::serialize(&tx).unwrap();
+        let encoded = BASE64_STANDARD.encode(&wire);
+        let simulation: RpcResponse<RpcSimulateTransactionResult> =
+            parse_success_result(rpc.handle_request_sync(create_test_request(
+                "simulateTransaction",
+                Some(json!([encoded, {"encoding": "base64", "sigVerify": true}])),
+            )));
+        assert_eq!(simulation.value.err, None);
+        assert_eq!(simulation.value.fee, Some(2 * TEST_SIGNATURE_FEE));
+        assert_eq!(root.get_balance(&recipient), 0);
+
+        let signature: String = parse_success_result(rpc.handle_request_sync(create_test_request(
+            "sendTransaction",
+            Some(json!([encoded, {"encoding": "base64"}])),
+        )));
+        let key = txid::index_key(&tx.message.hash());
+        let id = txid::to_hex(&tx.message.hash());
+        assert_eq!(signature, id);
+        let queued = receiver.try_recv().unwrap();
+        assert_eq!(queued.signature, key);
+        assert_eq!(queued.message_hash, tx.message.hash());
+        assert_eq!(queued.wire_transaction, wire);
+
+        let statuses = || {
+            let response: RpcResponse<Vec<Option<TransactionStatus>>> =
+                parse_success_result(rpc.handle_request_sync(create_test_request(
+                    "getSignatureStatuses",
+                    Some(json!([[signature, key.to_string()], {"commitment": "confirmed"}])),
+                )));
+            response.value
+        };
+        assert_eq!(statuses(), [None, None]);
+
+        // Execute the bytes handed to the send service, then publish the confirmed bank.
+        let bank = rpc
+            .bank_forks
+            .write()
+            .unwrap()
+            .insert(Bank::new_from_parent(root.clone(), *root.leader(), 1))
+            .clone_without_scheduler();
+        let submitted: VersionedTransaction =
+            wincode::deserialize(&queued.wire_transaction).unwrap();
+        let entry = next_versioned_entry(&bank.last_blockhash(), 1, vec![submitted]);
+        rpc.overwrite_working_bank_entries(vec![entry]);
+        bank.freeze();
+        assert_eq!(bank.get_balance(&recipient), amount);
+        rpc.meta.optimistically_confirmed_bank.write().unwrap().bank = bank.clone();
+        let statuses = statuses();
+        assert_eq!(statuses[0], statuses[1]);
+        let status = statuses[0].as_ref().unwrap();
+        assert_eq!(status.slot, bank.slot());
+        assert_eq!(status.status, Ok(()));
+        assert_eq!(
+            status.confirmation_status,
+            Some(TransactionConfirmationStatus::Confirmed)
+        );
+
+        let get_transaction = |encoding: &str, max_version: u8| {
+            rpc.handle_request_sync(create_test_request(
+                "getTransaction",
+                Some(json!([id, {
+                    "commitment": "confirmed",
+                    "encoding": encoding,
+                    "maxSupportedTransactionVersion": max_version,
+                }])),
+            ))
+        };
+        assert_eq!(
+            parse_failure_response(get_transaction("base64", 1)).0,
+            JSON_RPC_SERVER_ERROR_UNSUPPORTED_TRANSACTION_VERSION
+        );
+        for encoding in ["base58", "binary"] {
+            assert_eq!(
+                parse_failure_response(get_transaction(encoding, 2)).0,
+                ErrorCode::InvalidParams.code()
+            );
+        }
+
+        let ml_dsa = tx.signatures.get(0).unwrap();
+        let ed25519 = tx.signatures.get(1).unwrap();
+        let signatures = json!([
+            {
+                "scheme": "mlDsa44",
+                "signature": hex::encode(ml_dsa.signature()),
+                "publicKey": hex::encode(ml_dsa.public_key()),
+                "bump": ml_dsa.bump(),
+            },
+            {
+                "scheme": "ed25519",
+                "signature": hex::encode(ed25519.signature()),
+            },
+        ]);
+        let decoded: Vec<UiSignature> = serde_json::from_value(signatures.clone()).unwrap();
+        assert_eq!(decoded, UiSignature::encode_signatures(&tx));
+        let payer_address = payer.address().to_string();
+        for encoding in ["json", "jsonParsed"] {
+            let result: Value = parse_success_result(get_transaction(encoding, 2));
+            assert_eq!(result["transactionId"], id);
+            assert_eq!(result["version"], 2);
+            assert_eq!(result["transaction"]["signatures"], signatures);
+            let message = &result["transaction"]["message"];
+            assert_eq!(message["transactionConfig"]["computeUnitLimit"], 10_000);
+            let fee_payer = &message["accountKeys"][0];
+            if encoding == "jsonParsed" {
+                assert_eq!(fee_payer["pubkey"], payer_address);
+                assert_eq!(fee_payer["signer"], true);
+            } else {
+                assert_eq!(fee_payer, &payer_address);
+            }
+        }
+
+        let address_history = || -> Vec<RpcConfirmedTransactionStatusWithSignature> {
+            parse_success_result(rpc.handle_request_sync(create_test_request(
+                "getSignaturesForAddress",
+                Some(json!([payer.address().to_string(), {"commitment": "confirmed"}])),
+            )))
+        };
+        let stored: EncodedConfirmedTransactionWithStatusMeta =
+            parse_success_result(get_transaction("base64", 2));
+        assert_eq!(stored.slot, bank.slot());
+        assert_eq!(
+            stored.transaction.transaction_id.as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(stored.transaction_index, Some(0));
+        assert_eq!(
+            stored.transaction.version,
+            Some(TransactionVersion::Number(2))
+        );
+        assert_eq!(stored.transaction.transaction.decode(), Some(tx));
+
+        // getBlock also needs the parent blockhash and completed transaction history.
+        fill_blockstore_slot_with_ticks(&rpc.blockstore, 1, 0, 0, Hash::default());
+        rpc.max_complete_and_rooted_transaction_status_slot
+            .store(bank.slot(), Ordering::SeqCst);
+        let block: Value = parse_success_result(rpc.handle_request_sync(create_test_request(
+            "getBlock",
+            Some(json!([bank.slot(), {"commitment": "confirmed", "transactionDetails": "ids"}])),
+        )));
+        assert_eq!(block["transactionIds"], json!([id]));
+        assert!(block.get("signatures").is_none());
+        assert!(block.get("transactions").is_none());
+
+        let accounts: Value = parse_success_result(rpc.handle_request_sync(create_test_request(
+            "getBlock",
+            Some(json!([bank.slot(), {
+                "commitment": "confirmed",
+                "transactionDetails": "accounts",
+                "maxSupportedTransactionVersion": 2,
+            }])),
+        )));
+        assert_eq!(
+            accounts["transactions"][0]["transaction"]["signatures"],
+            signatures
+        );
+
+        let history = address_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].signature, signature);
+        assert_eq!(history[0].transaction_index, stored.transaction_index);
+
+        rpc.blockstore
+            .purge_transaction_history_for_slot_exact(bank.slot())
+            .unwrap();
+        assert!(parse_success_result::<Value>(get_transaction("base64", 2)).is_null());
+        assert!(address_history().is_empty());
+    }
+
+    #[test]
     fn test_rpc_send_transaction_preflight() {
         let exit = Arc::new(AtomicBool::new(false));
         let validator_exit = create_validator_exit(exit.clone());
@@ -7376,7 +7591,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_rpc_verify_signature() {
+    fn test_rpc_parse_index_key() {
         let tx = system_transaction::transfer(
             &Keypair::new(),
             &solana_pubkey::new_rand(),
@@ -7384,12 +7599,27 @@ pub mod tests {
             hash(&[0]),
         );
         assert_eq!(
-            verify_signature(&tx.signatures[0].to_string()).unwrap(),
+            parse_index_key(&tx.signatures[0].to_string()).unwrap(),
             tx.signatures[0]
         );
+        assert_eq!(
+            parse_index_key(&hex::encode(tx.signatures[0])).unwrap(),
+            tx.signatures[0]
+        );
+        assert!(parse_index_key(&"zz".repeat(64)).is_err());
+        let hash = tx.message.hash();
+        let (_, before, until, _) = verify_and_parse_signatures_for_address_params(
+            tx.message.account_keys[0].to_string(),
+            Some(txid::to_hex(&hash)),
+            Some(tx.signatures[0].to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(before, Some(txid::index_key(&hash)));
+        assert_eq!(until, Some(tx.signatures[0]));
         let bad_signature = "a1b2c3d4";
         assert_eq!(
-            verify_signature(bad_signature),
+            parse_index_key(bad_signature),
             Err(Error::invalid_params("Invalid param: WrongSize"))
         );
     }
@@ -8051,6 +8281,7 @@ pub mod tests {
         assert_eq!(confirmed_block.rewards, vec![]);
 
         for EncodedTransactionWithStatusMeta {
+            transaction_id,
             transaction,
             meta,
             version,
@@ -8062,11 +8293,18 @@ pub mod tests {
                  version"
             );
             if let EncodedTransaction::Json(transaction) = transaction {
-                if transaction.signatures[0] == confirmed_block_signatures[0].to_string() {
+                let UiSignature::Legacy(signature) = &transaction.signatures[0] else {
+                    panic!("expected a base58 signature");
+                };
+                assert_eq!(
+                    transaction_id,
+                    Some(hex::encode(signature.parse::<Signature>().unwrap()))
+                );
+                if *signature == confirmed_block_signatures[0].to_string() {
                     let meta = meta.unwrap();
                     assert_eq!(meta.status, Ok(()));
                     assert_eq!(meta.err, None);
-                } else if transaction.signatures[0] == confirmed_block_signatures[1].to_string() {
+                } else if *signature == confirmed_block_signatures[1].to_string() {
                     let meta = meta.unwrap();
                     assert_eq!(
                         meta.err,
@@ -8096,6 +8334,7 @@ pub mod tests {
         assert_eq!(confirmed_block.rewards, vec![]);
 
         for EncodedTransactionWithStatusMeta {
+            transaction_id,
             transaction,
             meta,
             version,
@@ -8109,6 +8348,10 @@ pub mod tests {
             if let EncodedTransaction::LegacyBinary(transaction) = transaction {
                 let decoded_transaction: Transaction =
                     wincode::deserialize(&bs58::decode(&transaction).into_vec().unwrap()).unwrap();
+                assert_eq!(
+                    transaction_id,
+                    Some(hex::encode(decoded_transaction.signatures[0]))
+                );
                 if decoded_transaction.signatures[0] == confirmed_block_signatures[0] {
                     let meta = meta.unwrap();
                     assert_eq!(meta.status, Ok(()));
@@ -8171,9 +8414,28 @@ pub mod tests {
         let confirmed_block = result.unwrap();
         assert!(confirmed_block.transactions.is_none());
         assert!(confirmed_block.rewards.is_none());
+        assert!(confirmed_block.transaction_ids.is_none());
         for (i, signature) in confirmed_block.signatures.unwrap()[..2].iter().enumerate() {
             assert_eq!(*signature, confirmed_block_signatures[i].to_string());
         }
+
+        let request = create_test_request(
+            "getBlock",
+            Some(json!([0u64, {"transactionDetails": "ids", "rewards": false}])),
+        );
+        let block: UiConfirmedBlock = parse_success_result(rpc.handle_request_sync(request));
+        let ids: Vec<_> = confirmed_block_signatures.iter().map(hex::encode).collect();
+        let lookup = create_test_request("getTransaction", Some(json!([ids[0]])));
+        let result: Value = parse_success_result(rpc.handle_request_sync(lookup));
+        assert_eq!(result["transactionId"], ids[0]);
+        assert_eq!(
+            result["transaction"]["signatures"][0],
+            confirmed_block_signatures[0].to_string()
+        );
+        assert_eq!(block.transaction_ids, Some(ids));
+        assert!(block.transactions.is_none());
+        assert!(block.signatures.is_none());
+        assert!(block.rewards.is_none());
 
         let request = create_test_request(
             "getBlock",
@@ -9716,9 +9978,9 @@ pub mod tests {
             assert_eq!(response.value, TEST_SIGNATURE_FEE);
         }
 
-        {
+        for version in [VersionedMessage::V1, VersionedMessage::V2] {
             const PRIORITY_FEE: u64 = 42;
-            let v1_msg = VersionedMessage::V1(v1::Message::new(
+            let message = version(v1::Message::new(
                 MessageHeader {
                     num_required_signatures: 1,
                     ..MessageHeader::default()
@@ -9735,7 +9997,7 @@ pub mod tests {
             let request = create_test_request(
                 "getFeeForMessage",
                 Some(json!([
-                    BASE64_STANDARD.encode(wincode::serialize(&v1_msg).unwrap())
+                    BASE64_STANDARD.encode(wincode::serialize(&message).unwrap())
                 ])),
             );
             let response: RpcResponse<u64> = parse_success_result(rpc.handle_request_sync(request));

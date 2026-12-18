@@ -19,9 +19,7 @@ use {
     agave_votor_messages::consensus_message::BlockId,
     rand::{Rng, rng, seq::SliceRandom},
     rand_chacha::{ChaChaRng, rand_core::SeedableRng},
-    solana_entry::entry::{
-        entries_to_verification_data, entry_views_to_verification_data, next_entry_mut,
-    },
+    solana_entry::entry::{entry_views_for_tests, next_entry_mut},
     solana_genesis_utils::{MAX_GENESIS_ARCHIVE_UNPACKED_SIZE, open_genesis_config},
     solana_hash::Hash,
     solana_leader_schedule::SlotLeader,
@@ -3076,7 +3074,7 @@ fn test_get_rooted_block() {
             let compute_units_consumed = Some(12345);
             let cost_units = Some(6789);
             let loaded_accounts_data_size = Some(4096);
-            let signature = transaction.signatures[0];
+            let signature = transaction.index_key().unwrap();
             let status = TransactionStatusMeta {
                 status: Ok(()),
                 fee: 42,
@@ -3300,10 +3298,7 @@ fn test_get_complete_block_with_block_markers() {
     let (slot_entries, num_shreds, is_full) = blockstore
         .get_slot_entry_views_with_shred_info(slot, 0, false)
         .unwrap();
-    assert_eq!(
-        entry_views_to_verification_data(&slot_entries),
-        entries_to_verification_data(&entries)
-    );
+    assert_eq!(slot_entries, entry_views_for_tests(entries.clone()));
     assert_eq!(num_shreds, u64::from(slot_end_index));
     assert!(is_full);
 
@@ -4024,7 +4019,7 @@ fn test_get_rooted_transaction() {
             let pre_token_balances = Some(vec![]);
             let post_token_balances = Some(vec![]);
             let rewards = Some(vec![]);
-            let signature = transaction.signatures[0];
+            let signature = transaction.index_key().unwrap();
             let return_data = Some(TransactionReturnData {
                 program_id: Pubkey::new_unique(),
                 data: vec![1, 2, 3],
@@ -4073,7 +4068,7 @@ fn test_get_rooted_transaction() {
         .collect();
 
     for (index, tx_with_meta) in expected_transactions.clone().into_iter().enumerate() {
-        let signature = tx_with_meta.transaction.signatures[0];
+        let signature = tx_with_meta.transaction.index_key().unwrap();
         assert_eq!(
             blockstore.get_rooted_transaction(signature).unwrap(),
             Some(ConfirmedTransactionWithStatusMeta {
@@ -4101,7 +4096,7 @@ fn test_get_rooted_transaction() {
         .unwrap();
     *blockstore.lowest_cleanup_slot.write().unwrap() = slot;
     for VersionedTransactionWithStatusMeta { transaction, .. } in expected_transactions {
-        let signature = transaction.signatures[0];
+        let signature = transaction.index_key().unwrap();
         assert_eq!(blockstore.get_rooted_transaction(signature).unwrap(), None);
         assert_eq!(
             blockstore
@@ -4155,7 +4150,7 @@ fn test_get_complete_transaction() {
                 program_id: Pubkey::new_unique(),
                 data: vec![1, 2, 3],
             });
-            let signature = transaction.signatures[0];
+            let signature = transaction.index_key().unwrap();
             let status = TransactionStatusMeta {
                 status: Ok(()),
                 fee: 42,
@@ -4200,7 +4195,7 @@ fn test_get_complete_transaction() {
         .collect();
 
     for (index, tx_with_meta) in expected_transactions.clone().into_iter().enumerate() {
-        let signature = tx_with_meta.transaction.signatures[0];
+        let signature = tx_with_meta.transaction.index_key().unwrap();
         assert_eq!(
             blockstore
                 .get_complete_transaction(signature, slot)
@@ -4220,7 +4215,7 @@ fn test_get_complete_transaction() {
         .unwrap();
     *blockstore.lowest_cleanup_slot.write().unwrap() = slot;
     for VersionedTransactionWithStatusMeta { transaction, .. } in expected_transactions {
-        let signature = transaction.signatures[0];
+        let signature = transaction.index_key().unwrap();
         assert_eq!(
             blockstore
                 .get_complete_transaction(signature, slot)
@@ -4381,7 +4376,7 @@ fn test_get_confirmed_signatures_for_address2() {
                 blockstore
                     .write_transaction_status(
                         slot,
-                        transaction.signatures[0],
+                        transaction.index_key().unwrap(),
                         transaction
                             .message
                             .static_account_keys()
@@ -4410,7 +4405,7 @@ fn test_get_confirmed_signatures_for_address2() {
                 blockstore
                     .write_transaction_status(
                         slot,
-                        transaction.signatures[0],
+                        transaction.index_key().unwrap(),
                         transaction
                             .message
                             .static_account_keys()
@@ -8053,7 +8048,7 @@ fn transaction_signatures(entries: &[Entry]) -> Vec<Signature> {
     entries
         .iter()
         .flat_map(|entry| entry.transactions.iter())
-        .map(|transaction| transaction.signatures[0])
+        .map(|transaction| transaction.index_key().unwrap())
         .collect()
 }
 
@@ -8067,7 +8062,7 @@ pub(crate) fn write_transaction_statuses_for_entries(
         .flat_map(|entry| entry.transactions.iter())
         .enumerate()
         .map(|(transaction_index, transaction)| {
-            let signature = transaction.signatures[0];
+            let signature = transaction.index_key().unwrap();
             let account_count = transaction.message.static_account_keys().len();
             let status = TransactionStatusMeta {
                 status: Ok(()),
@@ -8590,7 +8585,7 @@ fn test_complete_block_skips_pre_update_parent_entries() {
         complete_block
             .transactions
             .iter()
-            .map(|tx| tx.transaction.signatures[0])
+            .map(|tx| tx.transaction.index_key().unwrap())
             .collect::<Vec<_>>(),
         fixture.post_update_signatures
     );
@@ -8667,7 +8662,7 @@ fn test_complete_block_with_components_skips_pre_update_parent_components() {
             .block
             .transactions
             .iter()
-            .map(|tx| tx.transaction.signatures[0])
+            .map(|tx| tx.transaction.index_key().unwrap())
             .collect::<Vec<_>>(),
         fixture.post_update_signatures
     );

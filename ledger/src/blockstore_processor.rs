@@ -132,9 +132,6 @@ impl ExecuteBatchesInternalMetrics {
 ///
 /// Waiting ends the bank's scheduler session; processing further entries against the same bank
 /// requires wrapping it with a freshly taken scheduler again.
-///
-/// This method is for use testing against a single Bank, and assumes `Bank::transaction_count()`
-/// represents the number of transactions executed in this Bank
 #[cfg(feature = "dev-context-only-utils")]
 pub fn process_entries_for_tests(
     bank: &BankWithScheduler,
@@ -178,7 +175,7 @@ fn schedule_entries_for_tests(
     )?;
     unverified_signatures.verify()?;
 
-    let mut entry_starting_index: usize = bank.transaction_count().try_into().unwrap();
+    let mut entry_starting_index: usize = bank.executed_transaction_count().try_into().unwrap();
     let replay_entries = entries.into_iter().map(|entry| {
         let starting_index = entry_starting_index;
         if let EntryType::Transactions(ref transactions) = entry {
@@ -1015,7 +1012,7 @@ impl ConfirmationProgress {
 // arena contention from the pool workers
 enum AsyncVerificationResult {
     Poh {
-        entries: Arc<VerificationBatch<Vec<entry::EntryVerificationData>>>,
+        entries: Arc<VerificationBatch<Vec<EntryView<Bytes>>>>,
         elapsed_us: u64,
         error: Option<BlockstoreProcessorError>,
     },
@@ -1046,7 +1043,7 @@ impl<T> VerificationBatch<T> {
 }
 
 struct PohVerificationJob {
-    entries: Arc<VerificationBatch<Vec<entry::EntryVerificationData>>>,
+    entries: Arc<VerificationBatch<Vec<EntryView<Bytes>>>>,
     range: Range<usize>,
     start_hash: Hash,
     slot: Slot,
@@ -1196,7 +1193,7 @@ impl AsyncVerificationProgress {
     fn spawn_poh_verification(
         &mut self,
         worker_pool: &ReplayVerificationWorkerPool,
-        entries: Vec<entry::EntryVerificationData>,
+        entries: Vec<EntryView<Bytes>>,
         start_hash: Hash,
         slot: Slot,
     ) -> result::Result<(), BlockstoreProcessorError> {
@@ -1615,8 +1612,7 @@ fn confirm_slot_entries(
     }
 
     let last_entry_hash = entries.last().map(|e| e.hash);
-    let verify_entries =
-        (!skip_verification).then(|| entry::entry_views_to_verification_data(&entries));
+    let verify_entries = (!skip_verification).then(|| entries.clone());
 
     let validate_and_hash_transaction = {
         let bank = bank.clone_with_scheduler();
@@ -2686,7 +2682,7 @@ pub mod tests {
             program_id,
             bank.last_blockhash(),
         );
-        let signature = tx.signatures[0];
+        let signature = tx.index_key().unwrap();
         let entry = entry::next_versioned_entry(&bank.last_blockhash(), 1, vec![tx]);
 
         let result = process_entries_with_pool_for_tests(&pool, &bank, vec![entry]);
@@ -2703,6 +2699,100 @@ pub mod tests {
             );
             assert_matches!(bank.get_signature_status(&signature), None);
         }
+    }
+
+    #[test_case(false, true; "before activation")]
+    #[test_case(true, true; "valid mixed signatures")]
+    #[test_case(true, false; "invalid ML-DSA signature")]
+    fn test_replay_v2_mixed_signatures(active: bool, valid: bool) {
+        use {
+            solana_message::{VersionedMessage, v1},
+            solana_ml_dsa_keypair::MlDsa44Keypair,
+            solana_system_interface::instruction as system_instruction,
+            solana_transaction::versioned::VersionedTransaction,
+        };
+
+        let balance = 10 * LAMPORTS_PER_SOL;
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(balance);
+        genesis_config.fee_rate_governor.lamports_per_signature = 5_000;
+        let payer = MlDsa44Keypair::from_seed(&[7; 32]);
+        let sender = mint_keypair.pubkey();
+        let recipient = Pubkey::new_unique();
+        genesis_config
+            .accounts
+            .insert(payer.address(), genesis_config.accounts[&sender].clone());
+        let mut bank = Bank::new_for_tests(&genesis_config);
+        if !active {
+            bank.deactivate_feature(&agave_feature_set::enable_tx_v2::ID);
+        }
+        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let blockhash = bank.last_blockhash();
+
+        let message = v1::Message::try_compile_with_config(
+            &payer.address(),
+            &[system_instruction::transfer(
+                &sender,
+                &recipient,
+                LAMPORTS_PER_SOL,
+            )],
+            if valid { blockhash } else { Hash::new_unique() },
+            v1::TransactionConfig::empty()
+                .with_compute_unit_limit(10_000)
+                .with_loaded_accounts_data_size_limit(64 * 1024),
+        )
+        .unwrap();
+        let mut tx = VersionedTransaction::try_new_typed(
+            VersionedMessage::V2(message),
+            &[&payer, &mint_keypair],
+        )
+        .unwrap();
+        if !valid {
+            // Leave only the ML-DSA fee payer's signature over the wrong blockhash.
+            tx.message.set_recent_blockhash(blockhash);
+            let signature = mint_keypair.sign_message(&tx.message.serialize());
+            tx.signatures.set(1, (&signature).into());
+        }
+        let txid = tx.message.hash();
+        let entry = entry::next_versioned_entry(&blockhash, 1, vec![tx]);
+        let result = confirm_slot_entries_for_tests(&bank, vec![entry], false, blockhash);
+        if !active {
+            assert_matches!(
+                result,
+                Err(BlockstoreProcessorError::InvalidTransaction(
+                    TransactionError::UnsupportedVersion
+                ))
+            );
+            assert_eq!(bank.get_balance(&recipient), 0);
+            return;
+        }
+        if !valid {
+            assert_matches!(
+                result,
+                Err(BlockstoreProcessorError::InvalidTransaction(
+                    TransactionError::SignatureFailure
+                ))
+            );
+            return;
+        }
+        result.unwrap();
+        assert_eq!(bank.get_balance(&sender), balance - LAMPORTS_PER_SOL);
+        assert_eq!(bank.get_balance(&recipient), LAMPORTS_PER_SOL);
+        assert_eq!(
+            bank.get_balance(&payer.address()),
+            balance - 2 * bank.fee_structure().lamports_per_signature
+        );
+        assert_eq!(
+            bank.get_signature_status(&solana_transaction::txid::index_key(&txid)),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            bank.get_transaction_status_and_slot_from_status_cache(&txid, &blockhash),
+            Some((bank.slot(), true))
+        );
     }
 
     #[test]
@@ -3927,11 +4017,8 @@ pub mod tests {
         );
         let mut progress = AsyncVerificationProgress::new(channel_capacity);
         let start_hash = Hash::new_unique();
-        let verification_entries = entry::entries_to_verification_data(&create_ticks(
-            (num_workers + 1) as u64,
-            1,
-            start_hash,
-        ));
+        let verification_entries =
+            entry_views_for_tests(create_ticks((num_workers + 1) as u64, 1, start_hash));
 
         for _ in 0..10 {
             progress
@@ -3966,7 +4053,7 @@ pub mod tests {
 
         let start_hash = Hash::new_unique();
         let verification_entries =
-            entry::entries_to_verification_data(&create_ticks(num_items as u64, 1, start_hash));
+            entry_views_for_tests(create_ticks(num_items as u64, 1, start_hash));
         let transaction = system_transaction::transfer(
             &Keypair::new(),
             &Pubkey::new_unique(),

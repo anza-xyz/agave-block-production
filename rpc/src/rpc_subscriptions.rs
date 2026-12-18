@@ -662,7 +662,7 @@ fn filter_logs_results(
     LastNotifiedSlot,
 ) {
     let responses = logs.into_iter().flatten().map(|log| RpcLogsResponse {
-        signature: log.signature.to_string(),
+        signature: solana_transaction::txid::display_index_key(&log.signature),
         err: log.result.err().map(Into::into),
         logs: log.log_messages,
     });
@@ -2213,9 +2213,10 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
+    #[test_case::test_case(TransactionDetails::Signatures; "signatures")]
+    #[test_case::test_case(TransactionDetails::Ids; "ids")]
     #[serial]
-    fn test_check_confirmed_block_subscribe() {
+    fn test_check_confirmed_block_subscribe(details: TransactionDetails) {
         let exit = Arc::new(AtomicBool::new(false));
         let GenesisConfigInfo {
             genesis_config,
@@ -2257,7 +2258,7 @@ pub(crate) mod tests {
         let config = RpcBlockSubscribeConfig {
             commitment: Some(CommitmentConfig::confirmed()),
             encoding: Some(UiTransactionEncoding::Json),
-            transaction_details: Some(TransactionDetails::Signatures),
+            transaction_details: Some(details),
             show_rewards: None,
             max_supported_transaction_version: None,
         };
@@ -3789,6 +3790,31 @@ pub(crate) mod tests {
                 "subscription": subscription_id
             }
         })
+    }
+
+    #[test]
+    fn test_logs_subscribe_hex_txid() {
+        let id = Hash::new_unique();
+        let log = TransactionLogInfo {
+            signature: solana_transaction::txid::index_key(&id),
+            result: Ok(()),
+            log_messages: vec![],
+        };
+        let (mut responses, _) = filter_logs_results(
+            Some(vec![log]),
+            &LogsSubscriptionParams {
+                kind: LogsSubscriptionKind::All,
+                commitment: CommitmentConfig::processed(),
+            },
+            LastNotifiedSlot::default(),
+            Arc::new(Bank::new_for_tests(
+                &create_genesis_config(100).genesis_config,
+            )),
+        );
+        assert_eq!(
+            responses.next().unwrap().signature,
+            solana_transaction::txid::to_hex(&id)
+        );
     }
 
     #[test]

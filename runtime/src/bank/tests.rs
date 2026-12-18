@@ -92,6 +92,7 @@ use {
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_reward_info::RewardType,
+    solana_runtime_transaction::transaction_with_meta::StaticTransactionWithMeta,
     solana_sdk_ids::{ed25519_program, incinerator, native_loader, secp256k1_program},
     solana_seed_derivable::SeedDerivable,
     solana_sha256_hasher::hash,
@@ -1932,7 +1933,7 @@ fn test_status_cache_ignores_nonce(case: NonceTestCase, separate_nonce: bool) {
         .is_some();
     assert_eq!(is_message_hash_in_status_cache, is_blockhash_transaction);
 
-    let is_signature_in_status_cache = bank.get_signature_status(tx.signature()).is_some();
+    let is_signature_in_status_cache = bank.get_signature_status(&tx.index_key()).is_some();
     assert!(is_signature_in_status_cache);
 }
 
@@ -5590,7 +5591,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "HHzb719C9ZPqpaZS1pnz9yj9ThGhPpKLrBu9LX6hKadz",
+        "D5ezjNasWUjQ6uaHQhozvAZxKudcbcCSbHKdNzhRGFzE",
     );
 }
 
@@ -7953,7 +7954,7 @@ fn test_collect_transaction_logs() {
     };
     let (logs, mentions) =
         Bank::collect_transaction_logs(&config, &transaction, &execution_details).unwrap();
-    assert_eq!(logs.signature, *transaction.signature());
+    assert_eq!(logs.signature, transaction.index_key());
     assert_eq!(logs.log_messages, vec!["transaction log"]);
     assert!(mentions.is_empty());
 
@@ -8549,6 +8550,54 @@ fn test_verify_and_hash_transaction_sig_len() {
         ),
         Err(TransactionError::SanitizeFailure)
     );
+}
+
+#[test_case(MAX_V1_TRANSACTION_SIZE, true; "4096 bytes")]
+#[test_case(MAX_V1_TRANSACTION_SIZE + 1, false; "4097 bytes")]
+#[test_case(MAX_V1_TRANSACTION_SIZE_SIMD_0742, false; "8192 bytes")]
+fn test_v2_transaction_limits(size: usize, fits_initial_limit: bool) {
+    let GenesisConfigInfo { genesis_config, .. } =
+        create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    let tx = crate::test_utils::signed_transaction_with_size(
+        TransactionVersion::V2,
+        size,
+        &Keypair::new(),
+        Pubkey::new_unique(),
+        bank.last_blockhash(),
+    );
+    let view = transaction_view_from_versioned_transaction(tx).unwrap();
+    let verify = |bank: &Bank| {
+        bank.verify_transaction(view.clone(), TransactionVerificationMode::FullVerification)
+    };
+
+    bank.activate_feature(&feature_set::enable_tx_v2::ID);
+    bank.activate_feature(&feature_set::increase_tx_v1_size_limit::ID);
+    let buffered = verify(&bank).unwrap();
+    let check = |bank: &Bank| {
+        bank.check_transactions_before_execution::<RuntimeTransaction<_>>(
+            std::slice::from_ref(&buffered),
+            &[Ok(())],
+            bank.max_processing_age(),
+            &mut TransactionErrorMetrics::default(),
+        )
+        .pop()
+        .unwrap()
+        .err()
+    };
+    assert_eq!(check(&bank), None);
+
+    bank.deactivate_feature(&feature_set::increase_tx_v1_size_limit::ID);
+    let expected = (!fits_initial_limit).then_some(TransactionError::SanitizeFailure);
+    assert_eq!(verify(&bank).err(), expected);
+    assert_eq!(check(&bank), expected);
+
+    bank.deactivate_feature(&feature_set::enable_tx_v2::ID);
+    assert_eq!(
+        verify(&bank).err(),
+        Some(TransactionError::UnsupportedVersion)
+    );
+    assert_eq!(check(&bank), Some(TransactionError::UnsupportedVersion));
 }
 
 #[test]

@@ -12,18 +12,44 @@ use {
     solana_nonce_account as nonce_account,
     solana_program_runtime::execution_budget::SVMTransactionExecutionAndFeeBudgetLimits,
     solana_pubkey::Pubkey,
-    solana_runtime_transaction::transaction_with_meta::{
-        StaticMessageWithMeta, StaticTransactionWithMeta,
+    solana_runtime_transaction::{
+        transaction_limits::{MAX_V1_TRANSACTION_SIZE, MAX_V1_TRANSACTION_SIZE_SIMD_0742},
+        transaction_with_meta::{StaticMessageWithMeta, StaticTransactionWithMeta},
     },
     solana_svm::{
         account_loader::{CheckedTransactionDetails, TransactionCheckResult},
         transaction_error_metrics::TransactionErrorMetrics,
     },
     solana_svm_transaction::svm_message::SVMStaticMessage,
+    solana_transaction::versioned::TransactionVersion,
     solana_transaction_error::{TransactionError, TransactionResult},
 };
 
 impl Bank {
+    // Runtime transaction constructors allow v1 transactions up to the SIMD-0742 limit,
+    // so only a bank without the feature can reject one for its size.
+    fn check_v1_transaction_size(
+        &self,
+        tx: &impl StaticTransactionWithMeta,
+    ) -> TransactionResult<()> {
+        match tx.version() {
+            TransactionVersion::Number(1) => {}
+            _ => return Ok(()),
+        }
+
+        let max_size = if self.feature_set.snapshot().tx_v1_8k_size_limit_enabled {
+            MAX_V1_TRANSACTION_SIZE_SIMD_0742
+        } else {
+            MAX_V1_TRANSACTION_SIZE
+        };
+
+        if tx.serialized_size() > max_size {
+            Err(TransactionError::SanitizeFailure)
+        } else {
+            Ok(())
+        }
+    }
+
     /// A single-transaction check function that validates nonces with strict size and
     /// authority, returning the validated nonce address, and does not check status cache.
     pub fn check_transaction_without_status_cache(
@@ -32,6 +58,7 @@ impl Bank {
         max_age: usize,
         error_counters: &mut TransactionErrorMetrics,
     ) -> TransactionResult<Option<Pubkey>> {
+        self.check_v1_transaction_size(tx)?;
         let hash_queue = self.blockhash_queue.read().unwrap();
         let next_durable_nonce = hash_queue.next_durable_nonce();
         let strict_nonce_checks = true;
@@ -133,6 +160,7 @@ impl Bank {
                 .map(|(tx, lock_result)| {
                     let tx = tx.borrow();
                     lock_result.clone()?;
+                    self.check_v1_transaction_size(tx)?;
 
                     let compute_budget_and_limits =
                         self.check_compute_budget_and_limits(tx, error_counters)?;

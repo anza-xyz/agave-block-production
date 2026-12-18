@@ -87,6 +87,7 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub tx_v1_8k_size_limit_enabled: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -201,6 +202,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             reject_unregistered_static_syscalls: is_active(
                 &reject_unregistered_static_syscalls::ID,
             ),
+            tx_v1_8k_size_limit_enabled: is_active(&tx_v1_8k_size_limit_enabled::ID),
         }
     }
 }
@@ -1693,6 +1695,10 @@ pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
 }
 
+pub mod tx_v1_8k_size_limit_enabled {
+    solana_pubkey::declare_id!("8KTXNkRZFexjDHadwxurDbhuchNWptwkzPxVTgVDCMy9");
+}
+
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
     [
         (secp256k1_program_enabled::id(), "secp256k1 program"),
@@ -2844,6 +2850,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
+        ),
+        (
+            tx_v1_8k_size_limit_enabled::id(),
+            "SIMD-0742: Increase transaction v1 size limit to 8192 bytes",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

@@ -110,13 +110,18 @@ dependencies = [
  "signal-hook",
  "slab",
  "solana-clock",
+ "solana-keypair",
  "solana-message",
  "solana-metrics",
  "solana-perf",
  "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
+ "solana-signer",
  "solana-svm-transaction",
+ "solana-transaction",
  "tikv-jemallocator",
  "toml 1.1.7+spec-1.1.0",
+ "wincode",
 ]
 
 [[package]]

@@ -20,10 +20,12 @@ agave-unstable-api = []
 
 [dependencies]
 agave-block-engine-proto = { workspace = true }
+arc-swap = { workspace = true }
 log = { workspace = true }
 shaq = { workspace = true }
 solana-keypair = { workspace = true }
 solana-perf = { workspace = true }
+solana-pubkey = { workspace = true, features = ["std"] }
 solana-signer = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
@@ -33,6 +35,7 @@ tonic = { workspace = true, features = ["channel", "tls-native-roots", "tls-ring
 
 [dev-dependencies]
 solana-signature = { workspace = true, features = ["verify"] }
+test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

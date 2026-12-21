@@ -9,6 +9,7 @@ pub struct BlockEngineClientMetrics {
     pub(crate) received_bundles: AtomicUsize,
     pub(crate) rejected_bundles: AtomicUsize,
     pub(crate) dropped_bundles: AtomicUsize,
+    pub(crate) fee_info_failures: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub struct BlockEngineClientMetricsSnapshot {
     pub received_bundles: usize,
     pub rejected_bundles: usize,
     pub dropped_bundles: usize,
+    pub fee_info_failures: usize,
 }
 
 impl BlockEngineClientMetrics {
@@ -33,6 +35,7 @@ impl BlockEngineClientMetrics {
             received_bundles: self.received_bundles.swap(0, Relaxed),
             rejected_bundles: self.rejected_bundles.swap(0, Relaxed),
             dropped_bundles: self.dropped_bundles.swap(0, Relaxed),
+            fee_info_failures: self.fee_info_failures.swap(0, Relaxed),
         }
     }
 }

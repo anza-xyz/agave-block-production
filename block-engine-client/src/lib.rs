@@ -10,29 +10,34 @@ use {
             auth_service_client::AuthServiceClient,
         },
         block_engine::{
-            SubscribeBundlesRequest, SubscribeBundlesResponse, SubscribePacketsRequest,
-            SubscribePacketsResponse, block_engine_validator_client::BlockEngineValidatorClient,
+            BlockBuilderFeeInfoRequest, BlockBuilderFeeInfoResponse, SubscribeBundlesRequest,
+            SubscribeBundlesResponse, SubscribePacketsRequest, SubscribePacketsResponse,
+            block_engine_validator_client::BlockEngineValidatorClient,
         },
         bundle::BundleUuid,
         packet::{Meta as ProtoMeta, Packet},
     },
-    log::{info, warn},
+    arc_swap::ArcSwapOption,
+    log::{debug, info, warn},
     shaq::spsc::Producer,
     solana_keypair::Keypair,
     solana_perf::packet::{BytesPacket, BytesPacketBatch, Meta, PacketFlags},
+    solana_pubkey::Pubkey,
     solana_signer::Signer,
     std::{
         io,
+        pin::pin,
+        str::FromStr,
         sync::{Arc, atomic::Ordering::Relaxed},
         thread::{self, JoinHandle},
         time::Duration,
     },
     thiserror::Error,
-    tokio::time,
-    tokio_stream::{Stream, StreamExt},
+    tokio::time::{self, MissedTickBehavior},
+    tokio_stream::{Stream, StreamExt, wrappers::IntervalStream},
     tokio_util::sync::CancellationToken,
     tonic::{
-        Request, Status,
+        Code, Request, Response, Status,
         metadata::{AsciiMetadataValue, errors::InvalidMetadataValue},
         transport::{self, Channel, ClientTlsConfig, Endpoint},
     },
@@ -44,6 +49,8 @@ const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const DEFAULT_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_TCP_KEEPALIVE_RETRIES: u32 = 3;
 const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+const DEFAULT_FEE_INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const MAX_BLOCK_BUILDER_COMMISSION: u64 = 100;
 const SOL_BLOCK_ENGINE_CLIENT_THREAD_NAME: &str = "solBlkEngClient";
 
 /// Timeouts and intervals used by [`BlockEngineClient`].
@@ -61,6 +68,8 @@ pub struct BlockEngineClientConfig {
     pub tcp_keepalive_retries: u32,
     /// Delay before reconnecting after a failed session.
     pub reconnect_backoff: Duration,
+    /// Interval between block builder fee info requests.
+    pub fee_info_refresh_interval: Duration,
 }
 
 impl Default for BlockEngineClientConfig {
@@ -72,6 +81,7 @@ impl Default for BlockEngineClientConfig {
             tcp_keepalive_interval: DEFAULT_TCP_KEEPALIVE_INTERVAL,
             tcp_keepalive_retries: DEFAULT_TCP_KEEPALIVE_RETRIES,
             reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
+            fee_info_refresh_interval: DEFAULT_FEE_INFO_REFRESH_INTERVAL,
         }
     }
 }
@@ -115,12 +125,44 @@ pub enum BundleError {
     InvalidMember,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockBuilderFeeInfo {
+    pub block_builder: Pubkey,
+    pub commission: u64,
+}
+
+impl TryFrom<BlockBuilderFeeInfoResponse> for BlockBuilderFeeInfo {
+    type Error = FeeInfoError;
+
+    fn try_from(response: BlockBuilderFeeInfoResponse) -> Result<Self, Self::Error> {
+        let BlockBuilderFeeInfoResponse { pubkey, commission } = response;
+        let block_builder = Pubkey::from_str(&pubkey).map_err(|_| FeeInfoError::InvalidPubkey)?;
+        if commission > MAX_BLOCK_BUILDER_COMMISSION {
+            return Err(FeeInfoError::CommissionTooHigh(commission));
+        }
+        Ok(Self {
+            block_builder,
+            commission,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum FeeInfoError {
+    #[error("block builder pubkey is invalid")]
+    InvalidPubkey,
+    #[error("block builder commission {0} exceeds {MAX_BLOCK_BUILDER_COMMISSION}")]
+    CommissionTooHigh(u64),
+}
+
 /// Authenticates with a block engine as a validator and forwards the packets
-/// and bundles it streams. Reconnects with a fixed backoff after any failure.
+/// and bundles it streams. Publishes the latest block builder fee info to
+/// `fee_info`. Reconnects with a fixed backoff after any failure.
 pub struct BlockEngineClient {
     url: String,
     identity: Keypair,
     producer: Producer<BlockEngineMessage>,
+    fee_info: Arc<ArcSwapOption<BlockBuilderFeeInfo>>,
     config: BlockEngineClientConfig,
     metrics: Arc<BlockEngineClientMetrics>,
 }
@@ -130,6 +172,7 @@ impl BlockEngineClient {
         url: String,
         identity: Keypair,
         producer: Producer<BlockEngineMessage>,
+        fee_info: Arc<ArcSwapOption<BlockBuilderFeeInfo>>,
         config: BlockEngineClientConfig,
         metrics: Arc<BlockEngineClientMetrics>,
     ) -> Self {
@@ -137,6 +180,7 @@ impl BlockEngineClient {
             url,
             identity,
             producer,
+            fee_info,
             config,
             metrics,
         }
@@ -157,28 +201,25 @@ impl BlockEngineClient {
                         &client.identity,
                     )
                     .await?;
-                    let mut packets_request = Request::new(SubscribePacketsRequest {});
-                    packets_request
-                        .metadata_mut()
-                        .insert("authorization", access_token.clone());
-                    let mut bundles_request = Request::new(SubscribeBundlesRequest {});
-                    bundles_request
-                        .metadata_mut()
-                        .insert("authorization", access_token);
                     let mut validator = BlockEngineValidatorClient::new(channel);
                     let packets = validator
-                        .subscribe_packets(packets_request)
+                        .subscribe_packets(authorized(SubscribePacketsRequest {}, &access_token))
                         .await?
                         .into_inner();
                     let bundles = validator
-                        .subscribe_bundles(bundles_request)
+                        .subscribe_bundles(authorized(SubscribeBundlesRequest {}, &access_token))
                         .await?
                         .into_inner();
                     info!(
                         "Subscribed to block engine {} packets and bundles",
                         client.url
                     );
-                    client.consume(packets, bundles).await
+                    let fee_infos = pin!(request_fee_info_responses_stream(
+                        validator,
+                        access_token,
+                        client.config.fee_info_refresh_interval,
+                    ));
+                    client.consume(packets, bundles, fee_infos).await
                 });
                 runtime.block_on(cancel.run_until_cancelled_owned(run));
             })
@@ -199,11 +240,14 @@ impl BlockEngineClient {
         }
     }
 
-    /// Forwards packets and bundles until either stream ends (`Ok`) or fails.
+    /// Forwards packets and bundles and publishes fee info until any stream
+    /// ends (`Ok`) or fails. A failed fee info request ends the session only
+    /// when it is unauthenticated.
     async fn consume(
         &mut self,
         mut packets: impl Stream<Item = Result<SubscribePacketsResponse, Status>> + Unpin,
         mut bundles: impl Stream<Item = Result<SubscribeBundlesResponse, Status>> + Unpin,
+        mut fee_infos: impl Stream<Item = Result<BlockBuilderFeeInfoResponse, Status>> + Unpin,
     ) -> Result<(), SessionError> {
         loop {
             tokio::select! {
@@ -213,6 +257,10 @@ impl BlockEngineClient {
                 },
                 response = bundles.next() => match response {
                     Some(response) => self.forward_bundles(response?),
+                    None => return Ok(()),
+                },
+                response = fee_infos.next() => match response {
+                    Some(response) => self.publish_fee_info(response)?,
                     None => return Ok(()),
                 },
             }
@@ -269,6 +317,33 @@ impl BlockEngineClient {
         {
             metrics.dropped_bundles.fetch_add(len, Relaxed);
         }
+    }
+
+    fn publish_fee_info(
+        &mut self,
+        response: Result<BlockBuilderFeeInfoResponse, Status>,
+    ) -> Result<(), Status> {
+        let response = match response {
+            Ok(response) => response,
+            Err(status) if status.code() == Code::Unauthenticated => return Err(status),
+            Err(status) => {
+                warn!("Block engine fee info request failed: {status}");
+                self.metrics.fee_info_failures.fetch_add(1, Relaxed);
+                return Ok(());
+            }
+        };
+        match BlockBuilderFeeInfo::try_from(response) {
+            Ok(fee_info) if self.fee_info.load().as_deref() != Some(&fee_info) => {
+                debug!("Block engine fee info: {fee_info:?}");
+                self.fee_info.store(Some(Arc::new(fee_info)));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!("Block engine sent invalid fee info: {err}");
+                self.metrics.fee_info_failures.fetch_add(1, Relaxed);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -331,6 +406,33 @@ fn auth_tokens_request(identity: &Keypair, challenge: &str) -> GenerateAuthToken
     }
 }
 
+fn authorized<T>(message: T, access_token: &AsciiMetadataValue) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", access_token.clone());
+    request
+}
+
+fn request_fee_info_responses_stream(
+    validator: BlockEngineValidatorClient<Channel>,
+    access_token: AsciiMetadataValue,
+    interval: Duration,
+) -> impl Stream<Item = Result<BlockBuilderFeeInfoResponse, Status>> {
+    let mut ticks = time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    IntervalStream::new(ticks).then(move |_| {
+        let mut validator = validator.clone();
+        let request = authorized(BlockBuilderFeeInfoRequest {}, &access_token);
+        async move {
+            validator
+                .get_block_builder_fee_info(request)
+                .await
+                .map(Response::into_inner)
+        }
+    })
+}
+
 /// Converts a block engine packet into a [`BytesPacket`].
 /// Returns `None` for discarded packets and packets with missing or
 /// inconsistent metadata.
@@ -388,6 +490,7 @@ mod tests {
             collections::VecDeque,
             net::{IpAddr, Ipv4Addr, Ipv6Addr},
         },
+        test_case::test_case,
         tokio::time::Instant,
         tokio_stream::pending,
         tokio_util::sync::CancellationToken,
@@ -409,6 +512,7 @@ mod tests {
             "http://localhost".into(),
             Keypair::new(),
             producer,
+            Arc::default(),
             BlockEngineClientConfig::default(),
             Arc::clone(&metrics),
         );
@@ -650,7 +754,11 @@ mod tests {
     async fn consume_forwards_packets_until_stream_ends() {
         let (mut client, mut receiver, _) = client(2);
         let result = client
-            .consume(stream(vec![Ok(response(1)), Ok(response(2))]), pending())
+            .consume(
+                stream(vec![Ok(response(1)), Ok(response(2))]),
+                pending(),
+                pending(),
+            )
             .await;
         assert_matches!(result, Ok(()));
         assert_eq!(read_packets(&mut receiver).len(), 1);
@@ -666,7 +774,7 @@ mod tests {
             Err(Status::internal("stream failed")),
             Ok(response(2)),
         ]);
-        let result = client.consume(&mut packets, pending()).await;
+        let result = client.consume(&mut packets, pending(), pending()).await;
         assert_matches!(result, Err(SessionError::Status(_)));
         assert_eq!(read_packets(&mut receiver).len(), 1);
         assert!(receiver.try_read().is_none());
@@ -681,7 +789,7 @@ mod tests {
             Ok(bundles_response(&["first"])),
             Ok(bundles_response(&["second", "third"])),
         ]);
-        let result = client.consume(pending(), bundles).await;
+        let result = client.consume(pending(), bundles, pending()).await;
         assert_matches!(result, Ok(()));
         let uuids = |bundles: Vec<BlockEngineBundle>| {
             bundles
@@ -702,7 +810,7 @@ mod tests {
             Err(Status::internal("stream failed")),
             Ok(bundles_response(&["second"])),
         ]);
-        let result = client.consume(pending(), &mut bundles).await;
+        let result = client.consume(pending(), &mut bundles, pending()).await;
         assert_matches!(result, Err(SessionError::Status(_)));
         assert_eq!(read_bundles(&mut receiver).len(), 1);
         assert!(receiver.try_read().is_none());
@@ -717,7 +825,7 @@ mod tests {
         let (mut client, mut receiver, _) = client(4);
         let packets = stream(vec![Ok(response(1)), Ok(response(2))]).chain(pending());
         let bundles = stream(vec![Ok(bundles_response(&["bundle"]))]).chain(pending());
-        let result = time::timeout(BACKOFF, client.consume(packets, bundles)).await;
+        let result = time::timeout(BACKOFF, client.consume(packets, bundles, pending())).await;
         assert!(result.is_err());
         let (mut packets, mut bundles) = (Vec::new(), Vec::new());
         while let Some(message) = receiver.try_read() {
@@ -729,6 +837,95 @@ mod tests {
         assert_eq!(packets, [1, 2]);
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles[0].uuid, "bundle");
+    }
+
+    fn fee_info_response(block_builder: Pubkey, commission: u64) -> BlockBuilderFeeInfoResponse {
+        BlockBuilderFeeInfoResponse {
+            pubkey: block_builder.to_string(),
+            commission,
+        }
+    }
+
+    #[test_case("11111111111111111111111111111111", 100 => Ok(BlockBuilderFeeInfo {
+        block_builder: Pubkey::default(),
+        commission: 100,
+    }); "max commission")]
+    #[test_case("11111111111111111111111111111111", 101 => Err(FeeInfoError::CommissionTooHigh(101)); "commission above max")]
+    #[test_case("not a pubkey", 0 => Err(FeeInfoError::InvalidPubkey); "malformed pubkey")]
+    #[test_case("", 0 => Err(FeeInfoError::InvalidPubkey); "empty pubkey")]
+    fn converts_fee_info(
+        pubkey: &str,
+        commission: u64,
+    ) -> Result<BlockBuilderFeeInfo, FeeInfoError> {
+        BlockBuilderFeeInfo::try_from(BlockBuilderFeeInfoResponse {
+            pubkey: pubkey.into(),
+            commission,
+        })
+    }
+
+    #[tokio::test]
+    async fn consume_publishes_changed_fee_info_and_skips_failures() {
+        let (mut client, _receiver, metrics) = client(1);
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let first_commission = 3;
+        let second_commission = 5;
+        let invalid_commission = MAX_BLOCK_BUILDER_COMMISSION + 1;
+        let fee_infos = stream(vec![
+            Ok(fee_info_response(first, first_commission)),
+            Ok(fee_info_response(first, first_commission)),
+            Err(Status::unavailable("down")),
+            Ok(fee_info_response(second, invalid_commission)),
+        ]);
+        let result = client.consume(pending(), pending(), fee_infos).await;
+        assert_matches!(result, Ok(()));
+        assert_eq!(
+            client.fee_info.load_full().as_deref(),
+            Some(&BlockBuilderFeeInfo {
+                block_builder: first,
+                commission: first_commission,
+            })
+        );
+
+        let fee_infos = stream(vec![Ok(fee_info_response(second, second_commission))]);
+        let result = client.consume(pending(), pending(), fee_infos).await;
+        assert_matches!(result, Ok(()));
+        assert_eq!(
+            client.fee_info.load_full().as_deref(),
+            Some(&BlockBuilderFeeInfo {
+                block_builder: second,
+                commission: second_commission,
+            })
+        );
+        assert_eq!(
+            metrics.take(),
+            BlockEngineClientMetricsSnapshot {
+                fee_info_failures: 2,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn consume_stops_at_unauthenticated_fee_info_request() {
+        let (mut client, _receiver, _) = client(1);
+        let block_builder = Pubkey::new_unique();
+        let commission = 3;
+        let mut fee_infos = stream(vec![
+            Ok(fee_info_response(block_builder, commission)),
+            Err(Status::unauthenticated("token expired")),
+            Ok(fee_info_response(Pubkey::new_unique(), commission)),
+        ]);
+        let result = client.consume(pending(), pending(), &mut fee_infos).await;
+        assert_matches!(result, Err(SessionError::Status(status)) if status.code() == Code::Unauthenticated);
+        assert_eq!(
+            client.fee_info.load_full().as_deref(),
+            Some(&BlockBuilderFeeInfo {
+                block_builder,
+                commission,
+            })
+        );
+        assert!(fee_infos.next().await.is_some());
     }
 
     #[test]
@@ -857,6 +1054,7 @@ mod tests {
             "http://localhost".into(),
             Keypair::new(),
             producer,
+            Arc::default(),
             BlockEngineClientConfig {
                 reconnect_backoff: BACKOFF,
                 ..BlockEngineClientConfig::default()

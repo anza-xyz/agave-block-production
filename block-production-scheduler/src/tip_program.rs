@@ -4,6 +4,7 @@ use {
         check_response::{BundlePayload, Payload, TransactionState},
         resolved_transaction::ResolvedTransaction,
     },
+    agave_block_engine_client::BlockBuilderFeeInfo,
     agave_scheduling_utils::pubkeys_ptr::OwnedPubkeysPtr,
     rts_alloc::Allocator,
     solana_clock::Epoch,
@@ -52,12 +53,6 @@ pub(crate) struct TipDistributionArgs {
     pub(crate) vote_account: Pubkey,
     pub(crate) merkle_root_upload_authority: Pubkey,
     pub(crate) commission_bps: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BlockBuilderFeeInfo {
-    pub(crate) block_builder: Pubkey,
-    pub(crate) commission: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

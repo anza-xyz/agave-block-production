@@ -68,10 +68,12 @@ name = "agave-block-engine-client"
 version = "4.5.0-alpha.4"
 dependencies = [
  "agave-block-engine-proto",
+ "arc-swap",
  "log",
  "shaq",
  "solana-keypair",
  "solana-perf",
+ "solana-pubkey 4.4.0",
  "solana-signer",
  "thiserror 2.0.21",
  "tokio",
@@ -111,13 +113,18 @@ dependencies = [
  "signal-hook",
  "slab",
  "solana-clock",
+ "solana-keypair",
  "solana-message",
  "solana-metrics",
  "solana-perf",
  "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
+ "solana-signer",
  "solana-svm-transaction",
+ "solana-transaction",
  "tikv-jemallocator",
  "toml 1.1.7+spec-1.1.0",
+ "wincode",
 ]
 
 [[package]]

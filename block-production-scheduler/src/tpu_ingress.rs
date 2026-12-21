@@ -293,6 +293,7 @@ mod tests {
         assert!(should_accept_packets(&SchedulerState::LeaderReady {
             slot: 100,
             remaining_cost_units: 0,
+            remaining_allocated_accounts_data_size: u64::MAX,
             slot_start: Instant::now(),
             slot_duration: Duration::from_millis(400),
         }));

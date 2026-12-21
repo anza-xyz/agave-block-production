@@ -98,6 +98,7 @@ pub(super) fn setup_with_capacities(
     scheduler.state = SchedulerState::LeaderReady {
         slot: 100,
         remaining_cost_units: 0,
+        remaining_allocated_accounts_data_size: u64::MAX,
         slot_start: Instant::now(),
         slot_duration: Duration::from_millis(400),
     };
@@ -230,40 +231,82 @@ fn initializes_pacing_once_per_slot() {
     scheduler.state = SchedulerState::LeaderReady {
         slot: 100,
         remaining_cost_units: 100,
+        remaining_allocated_accounts_data_size: 1_000,
         slot_start: start,
         slot_duration: Duration::from_millis(400),
     };
     scheduler.handle_slot_change();
     assert_eq!(
-        scheduler.pacing_budget(start + Duration::from_millis(195), 0),
-        50
+        scheduler.pacing_budget(start + Duration::from_millis(195)),
+        SchedulingBudget {
+            compute_units: 50,
+            allocated_accounts_data_size: 500,
+        }
     );
 
     scheduler.state = SchedulerState::LeaderReady {
         slot: 100,
         remaining_cost_units: 90,
+        remaining_allocated_accounts_data_size: 900,
         slot_start: Instant::now(),
         slot_duration: Duration::from_millis(400),
     };
     scheduler.handle_slot_change();
+    scheduler.scheduled_cost = 10;
+    scheduler.scheduled_allocated_accounts_data_size = 100;
     assert_eq!(
-        scheduler.pacing_budget(start + Duration::from_millis(195), 10),
-        40
+        scheduler.pacing_budget(start + Duration::from_millis(195)),
+        SchedulingBudget {
+            compute_units: 40,
+            allocated_accounts_data_size: 400,
+        }
     );
 
     let next_start = Instant::now();
     scheduler.state = SchedulerState::LeaderReady {
         slot: 101,
         remaining_cost_units: 200,
+        remaining_allocated_accounts_data_size: 2_000,
         slot_start: next_start,
         slot_duration: Duration::from_millis(400),
     };
     scheduler.handle_slot_change();
-    assert_eq!(scheduler.pacing_budget(next_start, 0), 0);
+    assert_eq!(
+        scheduler.pacing_budget(next_start),
+        SchedulingBudget::default()
+    );
     assert_eq!(scheduler.scheduling_slot, Some(101));
     assert_eq!(
-        scheduler.pacing_budget(next_start + Duration::from_millis(195), 0),
-        100
+        scheduler.pacing_budget(next_start + Duration::from_millis(195)),
+        SchedulingBudget {
+            compute_units: 100,
+            allocated_accounts_data_size: 1_000,
+        }
+    );
+}
+
+#[test]
+fn keeps_largest_priority_limits() {
+    let (mut scheduler, _agave) = setup(2);
+    assert_eq!(scheduler.priority_limits, None);
+    for (slot, remaining_cost_units, remaining_allocated_accounts_data_size) in
+        [(100, 100, 1_000), (101, 50, 2_000)]
+    {
+        scheduler.state = SchedulerState::LeaderReady {
+            slot,
+            remaining_cost_units,
+            remaining_allocated_accounts_data_size,
+            slot_start: Instant::now(),
+            slot_duration: Duration::from_millis(400),
+        };
+        scheduler.handle_slot_change();
+    }
+    assert_eq!(
+        scheduler.priority_limits,
+        Some(PriorityLimits {
+            block_cost: 100,
+            allocated_accounts_data_size: 2_000,
+        })
     );
 }
 
@@ -366,6 +409,7 @@ fn bounds_clear_per_iteration() {
     SchedulerState::LeaderReady {
         slot: 100,
         remaining_cost_units: 0,
+        remaining_allocated_accounts_data_size: u64::MAX,
         slot_start: Instant::now(),
         slot_duration: Duration::from_millis(400),
     };

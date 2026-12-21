@@ -3,10 +3,14 @@
 
 use {
     crate::{
-        check_response::TransactionState, in_flight_tracker::InFlightTracker,
-        leader_slot_metrics::LeaderSlotMetrics, progress_tracker::SchedulerState,
-        schedule::SchedulerScratch, scheduling_details::SchedulingDetails,
-        tpu_ingress::should_accept_packets, transaction_container::TransactionContainer,
+        check_response::{PriorityLimits, TransactionState},
+        in_flight_tracker::InFlightTracker,
+        leader_slot_metrics::LeaderSlotMetrics,
+        progress_tracker::SchedulerState,
+        schedule::{SchedulerScratch, SchedulingBudget},
+        scheduling_details::SchedulingDetails,
+        tpu_ingress::should_accept_packets,
+        transaction_container::TransactionContainer,
     },
     agave_reserved_account_keys::ReservedAccountKeys,
     agave_scheduler_bindings::{
@@ -61,9 +65,13 @@ struct Scheduler {
     leader_slot_metrics: LeaderSlotMetrics,
     scheduling_details: SchedulingDetails,
     scheduling_slot: Option<Slot>,
-    cost_pacer: Option<CostPacer>,
+    pacer: Option<SlotPacer>,
     /// Estimated CUs dispatched in the current scheduling slot, used for pacing.
     scheduled_cost: u64,
+    /// Account data allocation dispatched in the current scheduling slot, used for pacing.
+    scheduled_allocated_accounts_data_size: u64,
+    /// `None` before the first leader slot.
+    priority_limits: Option<PriorityLimits>,
     /// Transactions held out of the priority queue until the next scheduling slot.
     deferred_execution: Vec<usize>,
     execution_margin: Duration,
@@ -86,6 +94,11 @@ struct Scheduler {
     max_cost_units_per_worker: u64,
     max_cost_units_per_batch: u64,
     target_entry_bytes_per_batch: u64,
+}
+
+struct SlotPacer {
+    compute_units: CostPacer,
+    allocated_accounts_data_size: CostPacer,
 }
 
 impl Scheduler {
@@ -117,8 +130,10 @@ impl Scheduler {
             leader_slot_metrics: LeaderSlotMetrics::default(),
             scheduling_details: SchedulingDetails::default(),
             scheduling_slot: None,
-            cost_pacer: None,
+            pacer: None,
             scheduled_cost: 0,
+            scheduled_allocated_accounts_data_size: 0,
+            priority_limits: None,
             deferred_execution: Vec::with_capacity(transaction_state_capacity),
             execution_margin,
             allocator,
@@ -150,7 +165,7 @@ impl Scheduler {
         self.handle_leader_window_end();
         self.handle_check_worker_responses();
         self.handle_tpu_ingress();
-        let budget = self.pacing_budget(Instant::now(), self.scheduled_cost);
+        let budget = self.pacing_budget(Instant::now());
         self.schedule(budget);
         self.scheduling_details.maybe_report();
         core::hint::spin_loop();
@@ -164,6 +179,7 @@ impl Scheduler {
         let SchedulerState::LeaderReady {
             slot,
             remaining_cost_units,
+            remaining_allocated_accounts_data_size,
             slot_start,
             slot_duration,
         } = self.state
@@ -178,14 +194,28 @@ impl Scheduler {
 
         self.scheduling_slot = Some(slot);
         self.scheduled_cost = 0;
+        self.scheduled_allocated_accounts_data_size = 0;
         for id in self.deferred_execution.drain(..) {
             self.transactions.requeue(id);
         }
-        self.cost_pacer = Some(CostPacer::new(
-            remaining_cost_units,
-            slot_start,
-            slot_duration.saturating_sub(self.execution_margin),
-        ));
+        let fill_duration = slot_duration.saturating_sub(self.execution_margin);
+        self.pacer = Some(SlotPacer {
+            compute_units: CostPacer::new(remaining_cost_units, slot_start, fill_duration),
+            allocated_accounts_data_size: CostPacer::new(
+                remaining_allocated_accounts_data_size,
+                slot_start,
+                fill_duration,
+            ),
+        });
+        // A scheduler connected mid-slot sees partly consumed limits. Keep the largest seen.
+        let observed = PriorityLimits {
+            block_cost: remaining_cost_units,
+            allocated_accounts_data_size: remaining_allocated_accounts_data_size,
+        };
+        self.priority_limits = Some(
+            self.priority_limits
+                .map_or(observed, |cached| cached.max(observed)),
+        );
     }
 
     fn handle_leader_window_end(&mut self) {
@@ -217,14 +247,21 @@ impl Scheduler {
         }
     }
 
-    fn pacing_budget(&self, now: Instant, consumed_cost: u64) -> u64 {
+    fn pacing_budget(&self, now: Instant) -> SchedulingBudget {
         if !matches!(self.state, SchedulerState::LeaderReady { slot, .. } if self.scheduling_slot == Some(slot))
         {
-            return 0;
+            return SchedulingBudget::default();
         }
-        self.cost_pacer
+        self.pacer
             .as_ref()
-            .map_or(0, |pacer| pacer.available_budget(now, consumed_cost))
+            .map_or_else(SchedulingBudget::default, |pacer| SchedulingBudget {
+                compute_units: pacer
+                    .compute_units
+                    .available_budget(now, self.scheduled_cost),
+                allocated_accounts_data_size: pacer
+                    .allocated_accounts_data_size
+                    .available_budget(now, self.scheduled_allocated_accounts_data_size),
+            })
     }
 }
 

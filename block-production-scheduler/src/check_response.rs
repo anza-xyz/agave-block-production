@@ -21,6 +21,24 @@ use {
 const MAX_CHECK_RESPONSE_PACKETS_PER_ITERATION: usize = 512;
 const BURN_PERCENT: u64 = 50;
 const PRIORITY_MULTIPLIER: u64 = 1_000_000;
+const BLOCK_BYTES_BUDGET: u64 = 5 * 1024 * 1024; // 5 MiB
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PriorityLimits {
+    pub(super) block_cost: u64,
+    pub(super) allocated_accounts_data_size: u64,
+}
+
+impl PriorityLimits {
+    pub(super) fn max(self, other: Self) -> Self {
+        Self {
+            block_cost: self.block_cost.max(other.block_cost),
+            allocated_accounts_data_size: self
+                .allocated_accounts_data_size
+                .max(other.allocated_accounts_data_size),
+        }
+    }
+}
 
 #[cfg_attr(
     not(test),
@@ -119,7 +137,8 @@ impl Scheduler {
                 unsafe { transaction.free(&self.allocator) };
                 continue;
             }
-            let priority = calculate_priority(response);
+            let transaction_bytes = transaction.view.data().len() as u64;
+            let priority = calculate_priority(response, transaction_bytes, self.priority_limits);
             let nonce_address = transaction.view.get_durable_nonce(true);
             if nonce_address
                 .is_some_and(|address| self.transactions.should_drop_nonce(address, priority))
@@ -204,7 +223,11 @@ fn has_sufficient_fee_payer_balance(
         .is_some_and(|total_fee| total_fee <= balance)
 }
 
-fn calculate_priority(response: &CheckResponse) -> u64 {
+fn calculate_priority(
+    response: &CheckResponse,
+    transaction_bytes: u64,
+    limits: Option<PriorityLimits>,
+) -> u64 {
     let reward = response.prioritization_fee.saturating_add(
         response.transaction_fee.saturating_sub(
             response
@@ -213,10 +236,27 @@ fn calculate_priority(response: &CheckResponse) -> u64 {
                 .wrapping_div(100),
         ),
     );
+    let priority_cost = limits.map_or(response.estimated_cost_units, |limits| {
+        // Charge the same fraction of the block's CU limit as the transaction uses
+        // of the block's allocation and bytes limits.
+        let allocated_data_size_cost = response
+            .allocated_accounts_data_size
+            .saturating_mul(limits.block_cost)
+            .checked_div(limits.allocated_accounts_data_size.max(1))
+            .expect("divisor is nonzero");
+        let serialized_size_cost = transaction_bytes
+            .saturating_mul(limits.block_cost)
+            .checked_div(BLOCK_BYTES_BUDGET)
+            .expect("bytes budget is nonzero");
+        response
+            .estimated_cost_units
+            .saturating_add(allocated_data_size_cost)
+            .saturating_add(serialized_size_cost)
+    });
     #[expect(clippy::arithmetic_side_effects, reason = "cost plus one is nonzero")]
     reward
         .saturating_mul(PRIORITY_MULTIPLIER)
-        .wrapping_div(response.estimated_cost_units.saturating_add(1))
+        .wrapping_div(priority_cost.saturating_add(1))
 }
 
 #[cfg(test)]
@@ -237,7 +277,56 @@ mod tests {
         solana_signature::Signature,
         solana_svm_transaction::svm_message::SVMMessage,
         solana_transaction::versioned::VersionedTransaction,
+        test_case::test_case,
     };
+
+    const TEST_LIMITS: PriorityLimits = PriorityLimits {
+        block_cost: 60_000_000,
+        allocated_accounts_data_size: 100_000_000,
+    };
+
+    #[test_case(None, 10_000_000, 1_232, 99; "no limits")]
+    #[test_case(Some(TEST_LIMITS), 0, 0, 99; "no allocation or bytes")]
+    #[test_case(Some(TEST_LIMITS), 10_000_000, 0, 6_000_099; "allocation")]
+    #[test_case(Some(TEST_LIMITS), 0, 1_232, 14_198; "bytes")]
+    #[test_case(Some(TEST_LIMITS), 10_000_000, 1_232, 6_014_198; "allocation and bytes")]
+    fn priority_prices_allocation_and_bytes(
+        limits: Option<PriorityLimits>,
+        allocated_accounts_data_size: u64,
+        transaction_bytes: u64,
+        expected_priority_cost: u64,
+    ) {
+        let response = CheckResponse {
+            parsing_and_sanitization_flags: 0,
+            status_cache_check_flags: 0,
+            age_nonce_check_flags: 0,
+            fee_payer_balance_flags: 0,
+            resolve_flags: 0,
+            scheduling_details_flags: 0,
+            included_slot: 0,
+            transaction_fee: 100,
+            prioritization_fee: 50,
+            estimated_cost_units: 99,
+            allocated_accounts_data_size,
+            balance_slot: 0,
+            fee_payer_balance: 0,
+            resolution_slot: 0,
+            min_alt_deactivation_slot: 0,
+            resolved_pubkeys: SharablePubkeys {
+                offset: 0,
+                num_pubkeys: 0,
+            },
+        };
+        let reward = 100u64;
+        let expected_priority = reward
+            .saturating_mul(PRIORITY_MULTIPLIER)
+            .checked_div(expected_priority_cost.saturating_add(1))
+            .unwrap();
+        assert_eq!(
+            calculate_priority(&response, transaction_bytes, limits),
+            expected_priority
+        );
+    }
 
     #[test]
     fn fee_payer_balance_boundaries() {

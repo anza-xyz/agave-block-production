@@ -196,7 +196,14 @@ impl Scheduler {
             }
         } else {
             for ((transaction, metadata), response) in batch.iter().zip(responses.iter()) {
-                let Some(transaction) = self.resolve_checked_transaction(transaction, response)
+                let response_accepted = response_is_valid(response)
+                    && has_sufficient_fee_payer_balance(
+                        response.transaction_fee,
+                        response.prioritization_fee,
+                        response.fee_payer_balance,
+                    );
+                let Some(transaction) =
+                    self.try_resolve_transaction(transaction, response, response_accepted)
                 else {
                     continue;
                 };
@@ -263,7 +270,11 @@ impl Scheduler {
             cost = cost.saturating_add(response.estimated_cost_units);
             allocated_accounts_data_size =
                 allocated_accounts_data_size.saturating_add(response.allocated_accounts_data_size);
-            if let Some(transaction) = self.resolve_checked_transaction(transaction, response) {
+            // Skips the fee payer balance check for bundles
+            let response_accepted = response_is_valid(response);
+            if let Some(transaction) =
+                self.try_resolve_transaction(transaction, response, response_accepted)
+            {
                 members.push(transaction);
             }
         }
@@ -284,10 +295,11 @@ impl Scheduler {
         })
     }
 
-    fn resolve_checked_transaction(
+    fn try_resolve_transaction(
         &self,
         transaction: TransactionPtr,
         response: &CheckResponse,
+        response_accepted: bool,
     ) -> Option<ResolvedTransaction> {
         // SAFETY: the worker has finished using this exclusively owned transaction.
         let transaction = unsafe { OwnedTransactionPtr::new(transaction, &self.allocator) };
@@ -295,13 +307,7 @@ impl Scheduler {
             .then_some(response.resolved_pubkeys);
         // SAFETY: performed resolution returns exclusive ownership of any pubkey allocation.
         let pubkeys = unsafe { OwnedPubkeysPtr::from_region(region, &self.allocator) };
-        if !response_is_valid(response)
-            || !has_sufficient_fee_payer_balance(
-                response.transaction_fee,
-                response.prioritization_fee,
-                response.fee_payer_balance,
-            )
-        {
+        if !response_accepted {
             return None;
         }
         // SAFETY: the transaction belongs to this allocator.

@@ -19,6 +19,14 @@ pub(super) type RawCheckBatch<'a> =
 pub(super) struct TpuTransactionMeta {
     pub(super) flags: u8,
     pub(super) src_addr: [u8; 16],
+    pub(super) kind: CheckBatchKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum CheckBatchKind {
+    Transaction,
+    Bundle,
 }
 
 /// Sends batches to check workers and tracks those awaiting a response.
@@ -192,6 +200,7 @@ mod tests {
         let meta = TpuTransactionMeta {
             flags: 0,
             src_addr: [0; 16],
+            kind: CheckBatchKind::Transaction,
         };
         let mut transactions = (0..2 * MAX_PACKETS_PER_CHECK_BATCH + 1)
             .map(|_| (transaction(&scheduler.allocator), meta));

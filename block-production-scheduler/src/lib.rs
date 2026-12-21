@@ -292,15 +292,23 @@ fn spawn_block_engine(
     let client_thread = client
         .spawn(cancel.clone())
         .map_err(BlockEngineError::SpawnClient)?;
+
+    let verifier_thread = match spawn_verifier(verifier_input, verifier_output, Arc::clone(&exit)) {
+        Ok(verifier_thread) => verifier_thread,
+        Err(err) => {
+            cancel.cancel();
+            if client_thread.join().is_err() {
+                warn!("Block engine client thread panicked");
+            }
+            return Err(BlockEngineError::SpawnVerifier(err));
+        }
+    };
     let block_engine = BlockEngineHandle {
         cancel,
         client_thread,
+        exit,
+        verifier_thread,
     };
-
-    if let Err(err) = spawn_verifier(verifier_input, verifier_output, exit) {
-        block_engine.stop();
-        return Err(BlockEngineError::SpawnVerifier(err));
-    }
     Ok((block_engine, block_engine_receiver))
 }
 
@@ -388,6 +396,8 @@ fn run_scheduler(
 struct BlockEngineHandle {
     cancel: CancellationToken,
     client_thread: JoinHandle<()>,
+    exit: Arc<AtomicBool>,
+    verifier_thread: JoinHandle<()>,
 }
 
 impl BlockEngineHandle {
@@ -395,6 +405,10 @@ impl BlockEngineHandle {
         self.cancel.cancel();
         if self.client_thread.join().is_err() {
             warn!("Block engine client thread panicked");
+        }
+        self.exit.store(true, Ordering::Relaxed);
+        if self.verifier_thread.join().is_err() {
+            warn!("Block engine verifier thread panicked");
         }
     }
 }

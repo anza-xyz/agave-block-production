@@ -181,10 +181,9 @@ impl Scheduler {
             .iter()
             .next()
             .is_some_and(|(_, metadata)| metadata.kind == CheckBatchKind::Bundle);
-        let transactions = batch.iter().zip(responses.iter());
         let mut buffer_attempts = 0usize;
         if is_bundle {
-            if let Some(bundle) = self.resolve_bundle(batch.len(), transactions) {
+            if let Some(bundle) = self.resolve_bundle(&batch, &responses) {
                 buffer_attempts = bundle.num_transactions();
                 buffer_transaction(
                     &mut self.transactions,
@@ -196,7 +195,7 @@ impl Scheduler {
                 );
             }
         } else {
-            for ((transaction, metadata), response) in transactions {
+            for ((transaction, metadata), response) in batch.iter().zip(responses.iter()) {
                 let Some(transaction) = self.resolve_checked_transaction(transaction, response)
                 else {
                     continue;
@@ -246,15 +245,15 @@ impl Scheduler {
         unsafe { responses.free(&self.allocator) };
     }
 
-    fn resolve_bundle<'a>(
+    fn resolve_bundle(
         &self,
-        num_members: usize,
-        transactions: impl Iterator<Item = ((TransactionPtr, TpuTransactionMeta), &'a CheckResponse)>,
+        batch: &RawCheckBatch,
+        responses: &CheckResponsesPtr,
     ) -> Option<TransactionState> {
-        let mut members = Vec::with_capacity(num_members);
+        let mut members = Vec::with_capacity(batch.len());
         let mut cost: u64 = 0;
         let mut allocated_accounts_data_size: u64 = 0;
-        for ((transaction, meta), response) in transactions {
+        for ((transaction, meta), response) in batch.iter().zip(responses.iter()) {
             assert_matches!(
                 meta.kind,
                 CheckBatchKind::Bundle,
@@ -268,7 +267,7 @@ impl Scheduler {
                 members.push(transaction);
             }
         }
-        if members.len() != num_members {
+        if members.len() != batch.len() {
             for transaction in members {
                 // SAFETY: this accepted view exclusively owns its shared allocations.
                 unsafe { transaction.free(&self.allocator) };

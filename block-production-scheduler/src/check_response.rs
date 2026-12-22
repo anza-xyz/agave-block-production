@@ -21,7 +21,6 @@ use {
 const MAX_CHECK_RESPONSE_PACKETS_PER_ITERATION: usize = 512;
 const BURN_PERCENT: u64 = 50;
 const PRIORITY_MULTIPLIER: u64 = 1_000_000;
-const BLOCK_BYTES_BUDGET: u64 = 5 * 1024 * 1024; // 5 MiB
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PriorityLimits {
@@ -137,8 +136,7 @@ impl Scheduler {
                 unsafe { transaction.free(&self.allocator) };
                 continue;
             }
-            let transaction_bytes = transaction.view.data().len() as u64;
-            let priority = calculate_priority(response, transaction_bytes, self.priority_limits);
+            let priority = calculate_priority(response, self.priority_limits);
             let nonce_address = transaction.view.get_durable_nonce(true);
             if nonce_address
                 .is_some_and(|address| self.transactions.should_drop_nonce(address, priority))
@@ -223,11 +221,7 @@ fn has_sufficient_fee_payer_balance(
         .is_some_and(|total_fee| total_fee <= balance)
 }
 
-fn calculate_priority(
-    response: &CheckResponse,
-    transaction_bytes: u64,
-    limits: Option<PriorityLimits>,
-) -> u64 {
+fn calculate_priority(response: &CheckResponse, limits: Option<PriorityLimits>) -> u64 {
     let reward = response.prioritization_fee.saturating_add(
         response.transaction_fee.saturating_sub(
             response
@@ -238,20 +232,15 @@ fn calculate_priority(
     );
     let priority_cost = limits.map_or(response.estimated_cost_units, |limits| {
         // Charge the same fraction of the block's CU limit as the transaction uses
-        // of the block's allocation and bytes limits.
+        // of the block's allocation limit.
         let allocated_data_size_cost = response
             .allocated_accounts_data_size
             .saturating_mul(limits.block_cost)
             .checked_div(limits.allocated_accounts_data_size.max(1))
             .expect("divisor is nonzero");
-        let serialized_size_cost = transaction_bytes
-            .saturating_mul(limits.block_cost)
-            .checked_div(BLOCK_BYTES_BUDGET)
-            .expect("bytes budget is nonzero");
         response
             .estimated_cost_units
             .saturating_add(allocated_data_size_cost)
-            .saturating_add(serialized_size_cost)
     });
     #[expect(clippy::arithmetic_side_effects, reason = "cost plus one is nonzero")]
     reward
@@ -285,15 +274,12 @@ mod tests {
         allocated_accounts_data_size: 100_000_000,
     };
 
-    #[test_case(None, 10_000_000, 1_232, 99; "no limits")]
-    #[test_case(Some(TEST_LIMITS), 0, 0, 99; "no allocation or bytes")]
-    #[test_case(Some(TEST_LIMITS), 10_000_000, 0, 6_000_099; "allocation")]
-    #[test_case(Some(TEST_LIMITS), 0, 1_232, 14_198; "bytes")]
-    #[test_case(Some(TEST_LIMITS), 10_000_000, 1_232, 6_014_198; "allocation and bytes")]
-    fn priority_prices_allocation_and_bytes(
+    #[test_case(None, 10_000_000, 99; "no limits")]
+    #[test_case(Some(TEST_LIMITS), 0, 99; "no allocation")]
+    #[test_case(Some(TEST_LIMITS), 10_000_000, 6_000_099; "allocation")]
+    fn priority_prices_allocation(
         limits: Option<PriorityLimits>,
         allocated_accounts_data_size: u64,
-        transaction_bytes: u64,
         expected_priority_cost: u64,
     ) {
         let response = CheckResponse {
@@ -322,10 +308,7 @@ mod tests {
             .saturating_mul(PRIORITY_MULTIPLIER)
             .checked_div(expected_priority_cost.saturating_add(1))
             .unwrap();
-        assert_eq!(
-            calculate_priority(&response, transaction_bytes, limits),
-            expected_priority
-        );
+        assert_eq!(calculate_priority(&response, limits), expected_priority);
     }
 
     #[test]

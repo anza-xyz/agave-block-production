@@ -1,4 +1,7 @@
-use {crate::Scheduler, solana_clock::Slot, solana_metrics::datapoint_info};
+use {
+    crate::Scheduler, agave_block_engine_client::BlockEngineClientMetricsSnapshot,
+    solana_clock::Slot, solana_metrics::datapoint_info,
+};
 
 #[derive(Default)]
 pub(super) struct LeaderSlotMetrics {
@@ -24,6 +27,8 @@ pub(super) struct LeaderSlotMetrics {
     pub(super) block_engine_bundles: usize,
     /// Block engine bundles dropped at ingress.
     pub(super) block_engine_dropped_bundles: usize,
+    /// Block engine client counters since the previous transition. `None` without a block engine.
+    block_engine_client: Option<BlockEngineClientMetricsSnapshot>,
 }
 
 impl LeaderSlotMetrics {
@@ -52,6 +57,41 @@ impl LeaderSlotMetrics {
                 self.block_engine_dropped_bundles,
                 i64
             ),
+            (
+                "block_engine_client_session_interruptions",
+                self.block_engine_client.map(|snapshot| snapshot.session_interruptions),
+                Option<i64>
+            ),
+            (
+                "block_engine_client_received_packets",
+                self.block_engine_client.map(|snapshot| snapshot.received_packets),
+                Option<i64>
+            ),
+            (
+                "block_engine_client_rejected_packets",
+                self.block_engine_client.map(|snapshot| snapshot.rejected_packets),
+                Option<i64>
+            ),
+            (
+                "block_engine_client_dropped_packets",
+                self.block_engine_client.map(|snapshot| snapshot.dropped_packets),
+                Option<i64>
+            ),
+            (
+                "block_engine_client_received_bundles",
+                self.block_engine_client.map(|snapshot| snapshot.received_bundles),
+                Option<i64>
+            ),
+            (
+                "block_engine_client_rejected_bundles",
+                self.block_engine_client.map(|snapshot| snapshot.rejected_bundles),
+                Option<i64>
+            ),
+            (
+                "block_engine_client_dropped_bundles",
+                self.block_engine_client.map(|snapshot| snapshot.dropped_bundles),
+                Option<i64>
+            ),
         );
     }
 }
@@ -63,7 +103,7 @@ impl Scheduler {
         if self.leader_slot_metrics.slot == slot || !self.in_flight.is_empty() {
             return;
         }
-        self.leader_slot_metrics.report();
+        self.report_leader_slot_metrics();
         self.leader_slot_metrics = LeaderSlotMetrics {
             slot,
             starting_transactions: self
@@ -72,5 +112,13 @@ impl Scheduler {
                 .saturating_add(self.check_queue.outstanding_packets()),
             ..LeaderSlotMetrics::default()
         };
+    }
+
+    pub(super) fn report_leader_slot_metrics(&mut self) {
+        self.leader_slot_metrics.block_engine_client = self
+            .block_engine
+            .as_ref()
+            .map(|ingress| ingress.client_metrics.take());
+        self.leader_slot_metrics.report();
     }
 }

@@ -13,7 +13,9 @@ use {
         scheduling_details::SchedulingDetails,
         transaction_container::TransactionContainer,
     },
-    agave_block_engine_client::{BlockEngineClient, BlockEngineClientConfig},
+    agave_block_engine_client::{
+        BlockEngineClient, BlockEngineClientConfig, BlockEngineClientMetrics,
+    },
     agave_reserved_account_keys::ReservedAccountKeys,
     agave_scheduler_bindings::{CheckWorkerToPackMessage, ProgressMessage, TpuToPackMessage},
     agave_scheduler_handshake::{
@@ -100,7 +102,7 @@ struct Scheduler {
     max_cost_units_per_worker: u64,
     max_cost_units_per_batch: u64,
     target_entry_bytes_per_batch: u64,
-    block_engine_receiver: Option<BlockEngineReceiver>,
+    block_engine: Option<BlockEngineFeed>,
 }
 
 impl Scheduler {
@@ -113,7 +115,7 @@ impl Scheduler {
         max_cost_units_per_worker: u64,
         max_cost_units_per_batch: u64,
         target_entry_bytes_per_batch: u64,
-        block_engine_receiver: Option<BlockEngineReceiver>,
+        block_engine: Option<BlockEngineFeed>,
     ) -> Result<Self, ClientHandshakeError> {
         let ClientSession {
             allocator,
@@ -152,7 +154,7 @@ impl Scheduler {
             max_cost_units_per_batch,
             target_entry_bytes_per_batch,
             workers,
-            block_engine_receiver,
+            block_engine,
         })
     }
 
@@ -243,14 +245,14 @@ pub enum BlockEngineError {
 /// The exit flag cannot interrupt an in-progress handshake. The timeout has the syscall-level
 /// semantics of [`client::connect`], rather than imposing a deadline on the entire handshake.
 pub fn run(mut config: Config, exit: Arc<AtomicBool>) -> Result<(), SchedulerError> {
-    let (block_engine, block_engine_receiver) = config
+    let (block_engine, block_engine_feed) = config
         .block_engine
         .take()
         .map(|block_engine_config| spawn_block_engine(block_engine_config, Arc::clone(&exit)))
         .transpose()?
         .unzip();
 
-    let result = connect_and_run(config, block_engine_receiver, &exit);
+    let result = connect_and_run(config, block_engine_feed, &exit);
 
     if let Some(block_engine) = block_engine {
         block_engine.stop();
@@ -271,7 +273,7 @@ pub fn run_session(
 fn spawn_block_engine(
     config: BlockEngineConfig,
     exit: Arc<AtomicBool>,
-) -> Result<(BlockEngineHandle, BlockEngineReceiver), BlockEngineError> {
+) -> Result<(BlockEngineHandle, BlockEngineFeed), BlockEngineError> {
     let identity = read_keypair_file(&config.validator_keypair_path).map_err(|err| {
         BlockEngineError::ReadKeypair {
             path: config.validator_keypair_path,
@@ -281,13 +283,14 @@ fn spawn_block_engine(
     let (client_producer, verifier_input) = shaq::spsc::pair(config.channel_capacity)?;
     let (verifier_output, block_engine_receiver) = shaq::spsc::pair(config.channel_capacity)?;
 
+    let client_metrics = Arc::default();
     let cancel = CancellationToken::new();
     let client = BlockEngineClient::new(
         config.block_engine_url,
         identity,
         client_producer,
         BlockEngineClientConfig::default(),
-        Arc::default(),
+        Arc::clone(&client_metrics),
     );
     let client_thread = client
         .spawn(cancel.clone())
@@ -309,12 +312,18 @@ fn spawn_block_engine(
         exit,
         verifier_thread,
     };
-    Ok((block_engine, block_engine_receiver))
+    Ok((
+        block_engine,
+        BlockEngineFeed {
+            receiver: block_engine_receiver,
+            client_metrics,
+        },
+    ))
 }
 
 fn connect_and_run(
     config: Config,
-    block_engine_receiver: Option<BlockEngineReceiver>,
+    block_engine_feed: Option<BlockEngineFeed>,
     exit: &AtomicBool,
 ) -> Result<(), ClientHandshakeError> {
     info!("Waiting for Agave at {}", config.ipc_path.display());
@@ -325,7 +334,7 @@ fn connect_and_run(
                 session,
                 config.scheduler,
                 config.session.check_worker_to_pack_capacity,
-                block_engine_receiver,
+                block_engine_feed,
                 exit,
             );
         }
@@ -368,7 +377,7 @@ fn run_scheduler(
     session: ClientSession,
     config: SchedulerConfig,
     check_response_capacity: usize,
-    block_engine_receiver: Option<BlockEngineReceiver>,
+    block_engine_feed: Option<BlockEngineFeed>,
     exit: &AtomicBool,
 ) -> Result<(), ClientHandshakeError> {
     let worker_count = session.workers.len();
@@ -381,14 +390,14 @@ fn run_scheduler(
         config.max_cost_units_per_worker,
         config.max_cost_units_per_batch,
         config.target_entry_bytes_per_batch,
-        block_engine_receiver,
+        block_engine_feed,
     )?;
 
     info!("Scheduler running with {worker_count} execution workers");
     while !exit.load(Ordering::Relaxed) {
         scheduler.run_iteration();
     }
-    scheduler.leader_slot_metrics.report();
+    scheduler.report_leader_slot_metrics();
     info!("Scheduler stopped");
     Ok(())
 }
@@ -411,4 +420,9 @@ impl BlockEngineHandle {
             warn!("Block engine verifier thread panicked");
         }
     }
+}
+
+struct BlockEngineFeed {
+    receiver: BlockEngineReceiver,
+    client_metrics: Arc<BlockEngineClientMetrics>,
 }

@@ -1,7 +1,7 @@
 use {
     crate::{
-        Scheduler, block_engine_verifier::VerifiedMessage, check_batch::TpuTransactionMeta,
-        tpu_ingress::should_accept_packets,
+        BlockEngineFeed, Scheduler, block_engine_verifier::VerifiedMessage,
+        check_batch::TpuTransactionMeta, tpu_ingress::should_accept_packets,
     },
     agave_scheduling_utils::transaction_ptr::{OwnedTransactionPtr, TransactionPtr},
     core::num::NonZeroUsize,
@@ -17,7 +17,7 @@ const BLOCK_ENGINE_PACKET_META: TpuTransactionMeta = TpuTransactionMeta {
 
 impl Scheduler {
     pub(super) fn handle_block_engine_ingress(&mut self) {
-        let Some(receiver) = self.block_engine_receiver.as_mut() else {
+        let Some(BlockEngineFeed { receiver, .. }) = self.block_engine.as_mut() else {
             return;
         };
         let accept_packets = should_accept_packets(&self.state);
@@ -94,12 +94,15 @@ mod tests {
         core::ptr::NonNull,
         shaq::spsc::Producer,
         solana_perf::packet::BytesPacketBatch,
-        std::assert_matches,
+        std::{assert_matches, sync::Arc},
     };
 
     fn connect(scheduler: &mut Scheduler) -> Producer<VerifiedMessage> {
         let (producer, consumer) = shaq::spsc::pair(64).unwrap();
-        scheduler.block_engine_receiver = Some(consumer);
+        scheduler.block_engine = Some(BlockEngineFeed {
+            receiver: consumer,
+            client_metrics: Arc::default(),
+        });
         producer
     }
 
@@ -115,7 +118,7 @@ mod tests {
     }
 
     fn next_queued(scheduler: &mut Scheduler) -> Option<VerifiedMessage> {
-        scheduler.block_engine_receiver.as_mut().unwrap().try_read()
+        scheduler.block_engine.as_mut().unwrap().receiver.try_read()
     }
 
     fn drain_checks(scheduler: &Scheduler, agave: &AgaveSession) -> Vec<Vec<u8>> {

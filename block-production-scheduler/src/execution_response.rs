@@ -41,6 +41,7 @@ impl Scheduler {
         };
         let mut estimated_cost = 0u64;
         let mut actual_cost = 0u64;
+        let mut unused_allocation = 0u64;
         let mut dropped = 0usize;
         if message.processed_code == processed_codes::PROCESSED {
             assert_eq!(
@@ -57,7 +58,8 @@ impl Scheduler {
             };
             for ((_, id), response) in batch.iter().zip(responses.iter()) {
                 let action = ExecutionResponseAction::from_response(response);
-                if response.not_included_reason == not_included_reasons::NONE {
+                let included = response.not_included_reason == not_included_reasons::NONE;
+                if included {
                     actual_cost = actual_cost.saturating_add(response.cost_units);
                     self.leader_slot_metrics.completed_transactions = self
                         .leader_slot_metrics
@@ -66,7 +68,7 @@ impl Scheduler {
                 } else if matches!(action, ExecutionResponseAction::Release) {
                     dropped = dropped.saturating_add(1);
                 }
-                estimated_cost = estimated_cost.saturating_add(complete_transaction(
+                let completed = complete_transaction(
                     id,
                     worker,
                     action,
@@ -74,7 +76,12 @@ impl Scheduler {
                     &mut self.account_locks,
                     &mut self.deferred_execution,
                     &self.allocator,
-                ));
+                );
+                estimated_cost = estimated_cost.saturating_add(completed.cost);
+                if !included {
+                    unused_allocation =
+                        unused_allocation.saturating_add(completed.allocated_accounts_data_size);
+                }
             }
             // SAFETY: all responses have been consumed and the allocation is exclusively ours.
             unsafe { responses.free(&self.allocator) };
@@ -84,14 +91,14 @@ impl Scheduler {
                 // All in-flight batches belong to scheduling_slot, which cannot advance
                 // until they drain. Stop scheduling even if progress still marks it ready.
                 // Keeping scheduling_slot prevents stale snapshots from reseeding the pacer.
-                self.cost_pacer = None;
+                self.pacer = None;
             }
             let action = ExecutionResponseAction::from_processed_code(message.processed_code);
             if matches!(action, ExecutionResponseAction::Release) {
                 dropped = dropped.saturating_add(batch.len());
             }
             for (_, id) in batch.iter() {
-                estimated_cost = estimated_cost.saturating_add(complete_transaction(
+                let completed = complete_transaction(
                     id,
                     worker,
                     action,
@@ -99,7 +106,10 @@ impl Scheduler {
                     &mut self.account_locks,
                     &mut self.deferred_execution,
                     &self.allocator,
-                ));
+                );
+                estimated_cost = estimated_cost.saturating_add(completed.cost);
+                unused_allocation =
+                    unused_allocation.saturating_add(completed.allocated_accounts_data_size);
             }
         }
         self.in_flight
@@ -112,6 +122,10 @@ impl Scheduler {
             .scheduled_cost
             .saturating_sub(estimated_cost)
             .saturating_add(actual_cost);
+        // Responses carry no actual allocation, so included transactions keep their estimate.
+        self.scheduled_allocated_accounts_data_size = self
+            .scheduled_allocated_accounts_data_size
+            .saturating_sub(unused_allocation);
         // SAFETY: transactions have been retained or freed; the returned container is exclusively ours.
         unsafe { batch.free() };
     }
@@ -125,10 +139,13 @@ fn complete_transaction(
     account_locks: &mut ThreadAwareAccountLocks,
     deferred_execution: &mut Vec<usize>,
     allocator: &Allocator,
-) -> u64 {
+) -> CompletedCost {
     let transaction = transactions.get_mut(id).unwrap();
     assert_eq!(transaction.execution_worker.take(), Some(worker));
-    let cost = transaction.cost;
+    let completed = CompletedCost {
+        cost: transaction.cost,
+        allocated_accounts_data_size: transaction.allocated_accounts_data_size,
+    };
     let writable = transaction.transaction.writable_accounts();
     let readonly = transaction.transaction.readonly_accounts();
     let account_keys = writable
@@ -146,7 +163,12 @@ fn complete_transaction(
             unsafe { transaction.transaction.free(allocator) };
         }
     }
-    cost
+    completed
+}
+
+struct CompletedCost {
+    cost: u64,
+    allocated_accounts_data_size: u64,
 }
 
 /// What happens to a transaction once its execution batch returns.
@@ -206,6 +228,7 @@ mod tests {
     ) -> SharableTransactionBatchRegion {
         let mut batch = ExecutionBatch::allocate(&scheduler.allocator).unwrap();
         let mut cost = 0u64;
+        let mut allocation = 0u64;
         for &id in ids {
             let priority_id = *scheduler
                 .transactions
@@ -233,9 +256,13 @@ mod tests {
             // SAFETY: the initialized transaction remains retained until its response is handled.
             unsafe { batch.try_push(region, id) }.unwrap();
             cost = cost.saturating_add(state.cost);
+            allocation = allocation.saturating_add(state.allocated_accounts_data_size);
         }
         scheduler.in_flight.track_batch(worker, ids.len(), cost);
         scheduler.scheduled_cost = scheduler.scheduled_cost.saturating_add(cost);
+        scheduler.scheduled_allocated_accounts_data_size = scheduler
+            .scheduled_allocated_accounts_data_size
+            .saturating_add(allocation);
         batch.to_sharable_transaction_batch_region()
     }
 
@@ -261,6 +288,19 @@ mod tests {
         let immediate = insert(&mut scheduler, 3, 100, &[2]);
         let deferred = insert(&mut scheduler, 2, 100, &[3]);
         let rejected = insert(&mut scheduler, 1, 100, &[4]);
+        let included_allocation = 10;
+        for (id, allocation) in [
+            (included, included_allocation),
+            (immediate, 20),
+            (deferred, 30),
+            (rejected, 40),
+        ] {
+            scheduler
+                .transactions
+                .get_mut(id)
+                .unwrap()
+                .allocated_accounts_data_size = allocation;
+        }
         let batch = batch(
             &mut scheduler,
             0,
@@ -290,6 +330,10 @@ mod tests {
         assert!(scheduler.in_flight.is_empty());
         assert_eq!(scheduler.in_flight.worker_load(0).cost_units, 0);
         assert_eq!(scheduler.scheduled_cost, 60);
+        assert_eq!(
+            scheduler.scheduled_allocated_accounts_data_size,
+            included_allocation
+        );
         assert!(scheduler.transactions.get(included).is_none());
         assert!(scheduler.transactions.get(rejected).is_none());
         assert_eq!(
@@ -338,12 +382,14 @@ mod tests {
         scheduler.state = SchedulerState::LeaderReady {
             slot: 101,
             remaining_cost_units: 1_000,
+            remaining_allocated_accounts_data_size: u64::MAX,
             slot_start: Instant::now(),
             slot_duration: Duration::from_millis(400),
         };
         scheduler.handle_slot_change();
         assert!(scheduler.deferred_execution.is_empty());
         assert_eq!(scheduler.scheduled_cost, 0);
+        assert_eq!(scheduler.scheduled_allocated_accounts_data_size, 0);
         assert_eq!(scheduler.transactions.pop_highest(), Some(immediate));
         assert_eq!(scheduler.transactions.pop_highest(), Some(deferred));
     }
@@ -373,6 +419,7 @@ mod tests {
         scheduler.handle_execution_worker_responses();
         assert!(scheduler.in_flight.is_empty());
         assert_eq!(scheduler.scheduled_cost, 0);
+        assert_eq!(scheduler.scheduled_allocated_accounts_data_size, 0);
         assert_eq!(scheduler.transactions.pop_highest(), Some(retry));
         assert!(scheduler.transactions.get(invalid).is_none());
         assert!(scheduler.deferred_execution.is_empty());

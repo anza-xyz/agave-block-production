@@ -17,6 +17,8 @@ pub(super) struct SchedulingSummary {
     pub(super) num_unschedulable_conflicts: usize,
     /// Number of transactions that were skipped due to thread capacity.
     pub(super) num_unschedulable_threads: usize,
+    /// Number of transactions that were skipped due to the allocation budget.
+    pub(super) num_unschedulable_budget: usize,
 }
 
 pub(super) struct SchedulingDetails {
@@ -34,6 +36,7 @@ pub(super) struct SchedulingDetails {
     pub(super) sum_num_scheduled: usize,
     pub(super) sum_unschedulable_conflicts: usize,
     pub(super) sum_unschedulable_threads: usize,
+    pub(super) sum_unschedulable_budget: usize,
 }
 
 impl Default for SchedulingDetails {
@@ -50,6 +53,7 @@ impl Default for SchedulingDetails {
             sum_num_scheduled: 0,
             sum_unschedulable_conflicts: 0,
             sum_unschedulable_threads: 0,
+            sum_unschedulable_budget: 0,
         }
     }
 }
@@ -87,6 +91,9 @@ impl SchedulingDetails {
         self.sum_unschedulable_threads = self
             .sum_unschedulable_threads
             .wrapping_add(scheduling_summary.num_unschedulable_threads);
+        self.sum_unschedulable_budget = self
+            .sum_unschedulable_budget
+            .wrapping_add(scheduling_summary.num_unschedulable_budget);
     }
 
     pub(super) fn maybe_report(&mut self) {
@@ -126,6 +133,11 @@ impl SchedulingDetails {
                     (
                         "num_unschedulable_threads",
                         self.sum_unschedulable_threads,
+                        i64
+                    ),
+                    (
+                        "num_unschedulable_budget",
+                        self.sum_unschedulable_budget,
                         i64
                     ),
                 );

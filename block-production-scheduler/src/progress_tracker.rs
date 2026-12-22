@@ -23,6 +23,7 @@ pub(crate) enum SchedulerState {
         slot_start: Instant,
         slot_duration: Duration,
         remaining_cost_units: u64,
+        remaining_allocated_accounts_data_size: u64,
     },
 }
 
@@ -63,6 +64,8 @@ impl SchedulerState {
                     slot_start: now.checked_sub(elapsed).unwrap_or(now),
                     slot_duration,
                     remaining_cost_units: progress.remaining_cost_units,
+                    remaining_allocated_accounts_data_size: progress
+                        .remaining_allocated_accounts_data_size,
                 },
                 state => panic!("unknown leader state: {state}"),
             };
@@ -95,7 +98,7 @@ mod tests {
             next_leader_slot: 104,
             leader_range_end: 107,
             remaining_cost_units: 123,
-            remaining_allocated_accounts_data_size: 0,
+            remaining_allocated_accounts_data_size: 456,
             latest_blockhash: [0; 32],
             target_bank_time_ms: 400,
         };
@@ -121,6 +124,7 @@ mod tests {
             slot_start,
             slot_duration: Duration::from_millis(400),
             remaining_cost_units: 123,
+            remaining_allocated_accounts_data_size: 456,
         };
         assert_eq!(state, expected);
         assert!(consumer.try_read().is_none());

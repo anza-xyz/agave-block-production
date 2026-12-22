@@ -19,8 +19,33 @@ use {
 
 const MAX_TRANSACTIONS_PER_BATCH: usize = 16;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SchedulingBudget {
+    pub(super) compute_units: u64,
+    pub(super) allocated_accounts_data_size: u64,
+}
+
+impl SchedulingBudget {
+    fn can_schedule(&self) -> bool {
+        // CU pacing allows the last transaction to exceed the target so we
+        // don't skip higher-priority transactions in favor of cheaper ones.
+        self.compute_units > 0
+    }
+
+    fn fits(&self, transaction: &TransactionState) -> bool {
+        transaction.allocated_accounts_data_size <= self.allocated_accounts_data_size
+    }
+
+    fn charge(&mut self, transaction: &TransactionState) {
+        self.compute_units = self.compute_units.saturating_sub(transaction.cost);
+        self.allocated_accounts_data_size = self
+            .allocated_accounts_data_size
+            .saturating_sub(transaction.allocated_accounts_data_size);
+    }
+}
+
 impl Scheduler {
-    pub(super) fn schedule(&mut self, budget: u64) {
+    pub(super) fn schedule(&mut self, budget: SchedulingBudget) {
         let SchedulerState::LeaderReady { slot, .. } = self.state else {
             return;
         };
@@ -36,10 +61,10 @@ impl Scheduler {
     fn schedule_transactions(
         &mut self,
         slot: Slot,
-        mut budget: u64,
+        mut budget: SchedulingBudget,
         summary: &mut SchedulingSummary,
     ) {
-        if budget == 0 {
+        if !budget.can_schedule() {
             return;
         }
         self.scheduling_scratch.reset();
@@ -67,10 +92,14 @@ impl Scheduler {
         // collecting successful assignments in scratch. Dequeue only those IDs afterward,
         // avoiding pop/requeue work for deferred transactions.
         for &id in self.transactions.iter_by_priority() {
-            if budget == 0 || allowed_workers.is_empty() {
+            if !budget.can_schedule() || allowed_workers.is_empty() {
                 break;
             }
             let transaction = self.transactions.get(id.id).unwrap();
+            if !budget.fits(transaction) {
+                summary.num_unschedulable_budget = summary.num_unschedulable_budget.wrapping_add(1);
+                continue;
+            }
             let worker = match try_schedule_transaction(
                 id.id,
                 transaction,
@@ -91,7 +120,10 @@ impl Scheduler {
                 }
             };
             self.scheduled_cost = self.scheduled_cost.saturating_add(transaction.cost);
-            budget = budget.saturating_sub(transaction.cost);
+            self.scheduled_allocated_accounts_data_size = self
+                .scheduled_allocated_accounts_data_size
+                .saturating_add(transaction.allocated_accounts_data_size);
+            budget.charge(transaction);
             scheduled.push((id, worker));
         }
 
@@ -387,12 +419,20 @@ mod tests {
         std::time::Instant,
     };
 
+    fn compute_budget(compute_units: u64) -> SchedulingBudget {
+        SchedulingBudget {
+            compute_units,
+            allocated_accounts_data_size: u64::MAX,
+        }
+    }
+
     fn setup() -> (Scheduler, AgaveSession) {
         let (mut scheduler, agave) = setup_with_workers(2, 2);
         let start = Instant::now();
         scheduler.state = SchedulerState::LeaderReady {
             slot: 100,
             remaining_cost_units: 1_000,
+            remaining_allocated_accounts_data_size: u64::MAX,
             slot_start: start,
             slot_duration: Duration::from_millis(400),
         };
@@ -439,7 +479,7 @@ mod tests {
         let third = insert(&mut scheduler, 2, 100, &[3]);
         let second = insert(&mut scheduler, 3, 100, &[2]);
         let first = insert(&mut scheduler, 4, 200, &[1]);
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
         assert_eq!(scheduler.scheduled_cost, 400);
         assert_eq!(scheduler.in_flight.worker_load(0).transactions, 2);
         assert_eq!(scheduler.in_flight.worker_load(0).cost_units, 200);
@@ -459,7 +499,7 @@ mod tests {
                 .collect();
             let queue_capacity = scheduler.workers[0].pack_to_worker.capacity();
             let sent_count = ids.len().min(queue_capacity * expected_count);
-            scheduler.schedule(1_000);
+            scheduler.schedule(compute_budget(1_000));
             assert_eq!(
                 scheduler.in_flight.worker_load(0).batches,
                 sent_count.div_ceil(expected_count)
@@ -484,6 +524,7 @@ mod tests {
         scheduler.state = SchedulerState::LeaderReady {
             slot: 100,
             remaining_cost_units: 1_000,
+            remaining_allocated_accounts_data_size: u64::MAX,
             slot_start: Instant::now(),
             slot_duration: Duration::from_millis(400),
         };
@@ -498,7 +539,7 @@ mod tests {
         let first = insert(&mut scheduler, 2, 10, &[1]);
         let second = insert(&mut scheduler, 1, 10, &[2]);
 
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
 
         assert_eq!(
             scheduler.in_flight.worker_load(0).batches,
@@ -516,7 +557,7 @@ mod tests {
         let first = insert(&mut scheduler, 3, 10, &[1]);
         let oversized = insert(&mut scheduler, 2, 30, &[1]);
         let last = insert(&mut scheduler, 1, 10, &[1]);
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
         assert_eq!(scheduler.scheduled_cost, 50);
         assert_eq!(scheduler.in_flight.worker_load(0).batches, 2);
         assert!(scheduler.transactions.pop_highest().is_none());
@@ -533,7 +574,7 @@ mod tests {
         let second = insert(&mut scheduler, 3, 100, &[2]);
         let third = insert(&mut scheduler, 2, 100, &[3]);
         let fourth = insert(&mut scheduler, 1, 50, &[4]);
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
         assert_batch(&mut scheduler, &mut agave, 0, &[first, third]);
         assert_batch(&mut scheduler, &mut agave, 1, &[second]);
         assert_batch(&mut scheduler, &mut agave, 1, &[fourth]);
@@ -562,7 +603,7 @@ mod tests {
         let second = insert(&mut scheduler, 2, 1, &[1]);
         let deferred = insert(&mut scheduler, 1, 1, &[1, 3]);
 
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
 
         assert_eq!(scheduler.scheduled_cost, 2);
         assert_eq!(scheduler.scheduling_details.sum_unschedulable_threads, 1);
@@ -608,7 +649,7 @@ mod tests {
                 ENTRY_OVERHEAD_BYTES + transaction_bytes * transactions_per_target - below_target;
             let second = insert(&mut scheduler, 2, 1, &[1]);
             let third = insert(&mut scheduler, 1, 1, &[1]);
-            scheduler.schedule(1_000);
+            scheduler.schedule(compute_budget(1_000));
             assert_eq!(scheduler.scheduled_cost, 3);
             assert!(scheduler.transactions.pop_highest().is_none());
             for expected in [first, second, third].chunks(expected_count) {
@@ -625,8 +666,8 @@ mod tests {
         let second = insert(&mut scheduler, 3, 100, &[2]);
         let blocked = insert(&mut scheduler, 2, 100, &[1, 2]);
         let same_worker = insert(&mut scheduler, 1, 100, &[1]);
-        scheduler.schedule(1_000);
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
+        scheduler.schedule(compute_budget(1_000));
         assert_eq!(scheduler.scheduled_cost, 300);
         let details = &scheduler.scheduling_details;
         assert_eq!(details.num_schedule_calls, 2);
@@ -652,8 +693,8 @@ mod tests {
         let first = insert(&mut scheduler, 3, 100, &[1]);
         let second = insert(&mut scheduler, 2, 60, &[1]);
         let deferred = insert(&mut scheduler, 1, 50, &[1]);
-        scheduler.schedule(1_000);
-        scheduler.schedule(1_000);
+        scheduler.schedule(compute_budget(1_000));
+        scheduler.schedule(compute_budget(1_000));
         assert_eq!(scheduler.in_flight.worker_load(0).cost_units, 160);
         assert_eq!(scheduler.scheduled_cost, 160);
         assert_eq!(scheduler.transactions.pop_highest(), Some(deferred));
@@ -666,12 +707,41 @@ mod tests {
         let (mut scheduler, mut agave) = setup();
         let first = insert(&mut scheduler, 2, 300, &[2]);
         let blocked = insert(&mut scheduler, 1, 101, &[2]);
-        scheduler.schedule(0);
+        scheduler.schedule(compute_budget(0));
         assert!(scheduler.in_flight.is_empty());
-        scheduler.schedule(1);
+        scheduler.schedule(compute_budget(1));
         assert_eq!(scheduler.scheduled_cost, 300);
         assert_eq!(scheduler.transactions.pop_highest(), Some(blocked));
         assert!(agave.workers[1].pack_to_worker.try_read().is_none());
         assert_batch(&mut scheduler, &mut agave, 0, &[first]);
+    }
+
+    #[test]
+    fn skips_transactions_over_allocation_budget() {
+        let (mut scheduler, mut agave) = setup();
+        let oversized = insert(&mut scheduler, 3, 100, &[1]);
+        let first = insert(&mut scheduler, 2, 100, &[2]);
+        let exhausted = insert(&mut scheduler, 1, 100, &[3]);
+        for (id, allocation) in [(oversized, 60), (first, 40), (exhausted, 20)] {
+            scheduler
+                .transactions
+                .get_mut(id)
+                .unwrap()
+                .allocated_accounts_data_size = allocation;
+        }
+        let budget = SchedulingBudget {
+            compute_units: 1_000,
+            allocated_accounts_data_size: 50,
+        };
+
+        scheduler.schedule(budget);
+
+        assert_eq!(scheduler.scheduled_cost, 100);
+        assert_eq!(scheduler.scheduled_allocated_accounts_data_size, 40);
+        assert_eq!(scheduler.scheduling_details.sum_unschedulable_budget, 2);
+        assert_eq!(scheduler.transactions.pop_highest(), Some(oversized));
+        assert_eq!(scheduler.transactions.pop_highest(), Some(exhausted));
+        assert_batch(&mut scheduler, &mut agave, 0, &[first]);
+        assert!(agave.workers[1].pack_to_worker.try_read().is_none());
     }
 }

@@ -83,6 +83,11 @@ Release channels have their own copy of this changelog:
 * Changed the default account storage file format to SplitFile.
 * Banking stage no longer takes bank account locks when executing transactions as leader.
   External scheduler implementations MUST avoid scheduling conflicting transactions in parallel.
+* Added the [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0742-increase-txv1-size-limit.md)
+  feature gate, which raises the v1 transaction size limit from 4096 to 8192 bytes.
+* TPU and TPU-forward now accept QUIC streams of up to 8192 bytes, up from 4096. This can roughly
+  double the peak inbound TPU bandwidth a validator receives. Make sure your network connection
+  has headroom for it.
 
 ### CLI
 

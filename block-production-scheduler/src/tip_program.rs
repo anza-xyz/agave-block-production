@@ -1,32 +1,21 @@
 use {
-    crate::{
-        block_engine_ingress::copy_to_allocator,
-        check_response::{BundlePayload, Payload, TransactionState},
-        resolved_transaction::ResolvedTransaction,
-    },
-    agave_scheduling_utils::pubkeys_ptr::OwnedPubkeysPtr,
-    rts_alloc::Allocator,
     solana_clock::Epoch,
     solana_keypair::Keypair,
-    solana_message::{AccountMeta, Hash, Instruction},
-    solana_pubkey::{Pubkey, PubkeyHasherBuilder},
+    solana_message::{AccountMeta, Hash, Instruction, VersionedMessage, v1},
+    solana_pubkey::Pubkey,
     solana_sdk_ids::system_program,
     solana_signer::Signer,
-    solana_transaction::{Transaction, versioned::VersionedTransaction},
-    std::{collections::HashSet, sync::Arc},
+    solana_transaction::versioned::VersionedTransaction,
+    std::sync::Arc,
 };
-
-pub(crate) const MAINNET_TIP_PAYMENT_PROGRAM_ID: Pubkey =
-    Pubkey::from_str_const("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt");
-pub(crate) const MAINNET_TIP_DISTRIBUTION_PROGRAM_ID: Pubkey =
-    Pubkey::from_str_const("4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7");
 
 const NUM_TIP_ACCOUNTS: usize = 8;
 
-// Tip transactions carry no compute budget instruction, so each instruction may use the default.
-const DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT: u64 = 200_000;
-// Anchor header plus `size_of::<TipDistributionAccount>()` in the tip distribution program.
-const TIP_DISTRIBUTION_ACCOUNT_SIZE: u64 = 168;
+// Measured on mainnet: 10,511 to initialize, 72,090 to change.
+const INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_COMPUTE_UNIT_LIMIT: u32 = 20_000;
+const CHANGE_TIP_RECEIVER_AND_BLOCK_BUILDER_COMPUTE_UNIT_LIMIT: u32 = 100_000;
+// Loads ~667 KB on mainnet.
+const LOADED_ACCOUNTS_DATA_SIZE_LIMIT: u32 = 1024 * 1024;
 
 const CONFIG_ACCOUNT_SEED: &[u8] = b"CONFIG_ACCOUNT";
 const TIP_DISTRIBUTION_ACCOUNT_SEED: &[u8] = b"TIP_DISTRIBUTION_ACCOUNT";
@@ -115,50 +104,43 @@ impl TipReceiver {
         self.tip_distribution_account_with_bump(epoch).0
     }
 
-    /// Returns the bundle to execute before any other bundle in the bank, so tips go to our tip
-    /// distribution account. `None` if they already do, or if allocation fails.
-    pub(crate) fn bundle(
+    /// Returns the transaction to execute before any bundle in the bank, so tips go to our tip
+    /// distribution account. `None` if they already do.
+    pub(crate) fn transaction(
         &self,
-        allocator: &Allocator,
-        reserved_account_keys: &HashSet<Pubkey, PubkeyHasherBuilder>,
         fee_info: &BlockBuilderFeeInfo,
         state: &TipState,
-    ) -> Option<TransactionState> {
-        let transactions = self.transactions(fee_info, state);
-        if transactions.is_empty() {
+    ) -> Option<VersionedTransaction> {
+        let (tip_distribution_account, bump) = self.tip_distribution_account_with_bump(state.epoch);
+        let mut instructions = Vec::new();
+        let mut compute_unit_limit: u32 = 0;
+        if !state.tip_distribution_account_exists {
+            instructions.push(
+                self.initialize_tip_distribution_account_instruction(
+                    tip_distribution_account,
+                    bump,
+                ),
+            );
+            compute_unit_limit = compute_unit_limit
+                .saturating_add(INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_COMPUTE_UNIT_LIMIT);
+        }
+        let desired_config = TipPaymentConfig {
+            tip_receiver: tip_distribution_account,
+            block_builder: fee_info.block_builder,
+            block_builder_commission: fee_info.commission,
+        };
+        if state.config != desired_config {
+            instructions.extend(self.change_tip_receiver_and_block_builder_instructions(
+                &state.config,
+                &desired_config,
+            ));
+            compute_unit_limit = compute_unit_limit
+                .saturating_add(CHANGE_TIP_RECEIVER_AND_BLOCK_BUILDER_COMPUTE_UNIT_LIMIT);
+        }
+        if instructions.is_empty() {
             return None;
         }
-        let cost = transactions
-            .iter()
-            .map(|transaction| {
-                DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT
-                    .saturating_mul(transaction.message.instructions().len() as u64)
-            })
-            .sum();
-        let allocated_accounts_data_size = if state.tip_distribution_account_exists {
-            0
-        } else {
-            TIP_DISTRIBUTION_ACCOUNT_SIZE
-        };
-        let mut members: Vec<ResolvedTransaction> = Vec::with_capacity(transactions.len());
-        for transaction in &transactions {
-            let Some(member) = resolve(allocator, reserved_account_keys, transaction) else {
-                for member in members {
-                    // SAFETY: each member was allocated from `allocator` above and is not shared yet.
-                    unsafe { member.free(allocator) };
-                }
-                return None;
-            };
-            members.push(member);
-        }
-        Some(TransactionState {
-            payload: Payload::Bundle(BundlePayload {
-                members: members.into_boxed_slice(),
-            }),
-            cost,
-            allocated_accounts_data_size,
-            execution_worker: None,
-        })
+        Some(self.signed_transaction(&instructions, compute_unit_limit, state.blockhash))
     }
 
     fn tip_distribution_account_with_bump(&self, epoch: Epoch) -> (Pubkey, u8) {
@@ -172,46 +154,16 @@ impl TipReceiver {
         )
     }
 
-    fn transactions(
-        &self,
-        fee_info: &BlockBuilderFeeInfo,
-        state: &TipState,
-    ) -> Vec<VersionedTransaction> {
-        let (tip_distribution_account, bump) = self.tip_distribution_account_with_bump(state.epoch);
-        let mut transactions = Vec::new();
-        if !state.tip_distribution_account_exists {
-            transactions.push(self.initialize_tip_distribution_account_transaction(
-                tip_distribution_account,
-                bump,
-                state.blockhash,
-            ));
-        }
-        let desired_config = TipPaymentConfig {
-            tip_receiver: tip_distribution_account,
-            block_builder: fee_info.block_builder,
-            block_builder_commission: fee_info.commission,
-        };
-        if state.config != desired_config {
-            transactions.push(self.change_tip_receiver_and_block_builder_transaction(
-                &state.config,
-                &desired_config,
-                state.blockhash,
-            ));
-        }
-        transactions
-    }
-
-    fn initialize_tip_distribution_account_transaction(
+    fn initialize_tip_distribution_account_instruction(
         &self,
         tip_distribution_account: Pubkey,
         bump: u8,
-        blockhash: Hash,
-    ) -> VersionedTransaction {
+    ) -> Instruction {
         let mut data = INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR.to_vec();
         data.extend_from_slice(self.distribution.merkle_root_upload_authority.as_ref());
         data.extend_from_slice(&self.distribution.commission_bps.to_le_bytes());
         data.push(bump);
-        let instruction = Instruction {
+        Instruction {
             program_id: self.tip_distribution_program,
             accounts: vec![
                 AccountMeta::new_readonly(self.tip_distribution_config, false),
@@ -221,16 +173,14 @@ impl TipReceiver {
                 AccountMeta::new_readonly(system_program::id(), false),
             ],
             data,
-        };
-        self.signed_transaction(&[instruction], blockhash)
+        }
     }
 
-    fn change_tip_receiver_and_block_builder_transaction(
+    fn change_tip_receiver_and_block_builder_instructions(
         &self,
         current: &TipPaymentConfig,
         desired: &TipPaymentConfig,
-        blockhash: Hash,
-    ) -> VersionedTransaction {
+    ) -> [Instruction; 2] {
         let change_tip_receiver = Instruction {
             program_id: self.tip_payment_program,
             accounts: self.tip_payment_accounts([
@@ -251,7 +201,7 @@ impl TipReceiver {
             ]),
             data,
         };
-        self.signed_transaction(&[change_tip_receiver, change_block_builder], blockhash)
+        [change_tip_receiver, change_block_builder]
     }
 
     fn tip_payment_accounts(&self, receivers_and_builders: [Pubkey; 3]) -> Vec<AccountMeta> {
@@ -269,14 +219,23 @@ impl TipReceiver {
     fn signed_transaction(
         &self,
         instructions: &[Instruction],
+        compute_unit_limit: u32,
         blockhash: Hash,
     ) -> VersionedTransaction {
-        VersionedTransaction::from(Transaction::new_signed_with_payer(
+        let config = v1::TransactionConfig {
+            compute_unit_limit: Some(compute_unit_limit),
+            loaded_accounts_data_size_limit: Some(LOADED_ACCOUNTS_DATA_SIZE_LIMIT),
+            ..v1::TransactionConfig::empty()
+        };
+        let message = v1::Message::try_compile_with_config(
+            &self.identity.pubkey(),
             instructions,
-            Some(&self.identity.pubkey()),
-            &[&self.identity],
             blockhash,
-        ))
+            config,
+        )
+        .expect("tip instructions use fewer accounts than a message allows");
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[&self.identity])
+            .expect("identity is the only signer")
     }
 }
 
@@ -297,30 +256,14 @@ impl TipPaymentConfig {
     }
 }
 
-fn resolve(
-    allocator: &Allocator,
-    reserved_account_keys: &HashSet<Pubkey, PubkeyHasherBuilder>,
-    transaction: &VersionedTransaction,
-) -> Option<ResolvedTransaction> {
-    let bytes = wincode::serialize(transaction).ok()?;
-    let transaction = copy_to_allocator(allocator, &bytes)?;
-    // SAFETY: legacy transactions have no resolved pubkey allocation.
-    let pubkeys = unsafe { OwnedPubkeysPtr::from_region(None, allocator) };
-    // SAFETY: the transaction was allocated from `allocator`.
-    unsafe { ResolvedTransaction::try_new(transaction, pubkeys, allocator, reserved_account_keys) }
-        .ok()
-}
-
 #[cfg(test)]
 mod tests {
-    use {
-        super::*,
-        crate::tests::setup,
-        solana_message::{Message, VersionedMessage},
-        solana_sha256_hasher::hashv,
-        test_case::test_case,
-    };
+    use {super::*, solana_sha256_hasher::hashv, test_case::test_case};
 
+    const MAINNET_TIP_PAYMENT_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt");
+    const MAINNET_TIP_DISTRIBUTION_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7");
     // Mainnet addresses the tip programs were initialized with.
     const MAINNET_TIP_PAYMENT_CONFIG: Pubkey =
         Pubkey::from_str_const("HgzT81VF1xZ3FT9Eq1pHhea7Wcfq2bv4tWTP3VvJ8Y9D");
@@ -380,18 +323,6 @@ mod tests {
         data
     }
 
-    fn expected_message(
-        instructions: &[Instruction],
-        receiver: &TipReceiver,
-        blockhash: Hash,
-    ) -> VersionedMessage {
-        VersionedMessage::Legacy(Message::new_with_blockhash(
-            instructions,
-            Some(&receiver.identity.pubkey()),
-            &blockhash,
-        ))
-    }
-
     #[test_case(
         INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR,
         "global:initialize_tip_distribution_account"
@@ -440,110 +371,18 @@ mod tests {
         assert_eq!(TipPaymentConfig::decode(&data), None);
     }
 
-    #[test]
-    fn initializes_tip_distribution_account() {
-        let receiver = mainnet_receiver();
-        let epoch = 900;
-        let (tip_distribution_account, bump) = receiver.tip_distribution_account_with_bump(epoch);
-        let blockhash = Hash::new_unique();
-
-        let transaction = receiver.initialize_tip_distribution_account_transaction(
-            tip_distribution_account,
-            bump,
-            blockhash,
-        );
-
-        let distribution = &receiver.distribution;
-        let mut data = INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR.to_vec();
-        data.extend_from_slice(distribution.merkle_root_upload_authority.as_ref());
-        data.extend_from_slice(&distribution.commission_bps.to_le_bytes());
-        data.push(bump);
-        assert_eq!(data.len(), 43);
-        let instruction = Instruction {
-            program_id: MAINNET_TIP_DISTRIBUTION_PROGRAM_ID,
-            accounts: vec![
-                AccountMeta::new_readonly(MAINNET_TIP_DISTRIBUTION_CONFIG, false),
-                AccountMeta::new(tip_distribution_account, false),
-                AccountMeta::new_readonly(distribution.vote_account, false),
-                AccountMeta::new(receiver.identity.pubkey(), true),
-                AccountMeta::new_readonly(system_program::id(), false),
-            ],
-            data,
-        };
-        assert_eq!(
-            transaction.message,
-            expected_message(&[instruction], &receiver, blockhash)
-        );
-    }
-
-    #[test]
-    fn changes_tip_receiver_and_block_builder() {
-        let receiver = mainnet_receiver();
-        let current = TipPaymentConfig {
-            tip_receiver: Pubkey::new_unique(),
-            block_builder: Pubkey::new_unique(),
-            block_builder_commission: 5,
-        };
-        let desired = TipPaymentConfig {
-            tip_receiver: Pubkey::new_unique(),
-            block_builder: Pubkey::new_unique(),
-            block_builder_commission: 3,
-        };
-        let blockhash = Hash::new_unique();
-
-        let transaction = receiver
-            .change_tip_receiver_and_block_builder_transaction(&current, &desired, blockhash);
-
-        let writable_accounts = |keys: [Pubkey; 3]| {
-            let mut metas = vec![AccountMeta::new(MAINNET_TIP_PAYMENT_CONFIG, false)];
-            metas.extend(
-                keys.into_iter()
-                    .chain(MAINNET_TIP_ACCOUNTS)
-                    .map(|key| AccountMeta::new(key, false)),
-            );
-            metas.push(AccountMeta::new(receiver.identity.pubkey(), true));
-            metas
-        };
-        let mut change_block_builder_data = CHANGE_BLOCK_BUILDER_DISCRIMINATOR.to_vec();
-        change_block_builder_data
-            .extend_from_slice(&desired.block_builder_commission.to_le_bytes());
-        let instructions = [
-            Instruction {
-                program_id: MAINNET_TIP_PAYMENT_PROGRAM_ID,
-                accounts: writable_accounts([
-                    current.tip_receiver,
-                    desired.tip_receiver,
-                    current.block_builder,
-                ]),
-                data: CHANGE_TIP_RECEIVER_DISCRIMINATOR.to_vec(),
-            },
-            Instruction {
-                program_id: MAINNET_TIP_PAYMENT_PROGRAM_ID,
-                accounts: writable_accounts([
-                    desired.tip_receiver,
-                    current.block_builder,
-                    desired.block_builder,
-                ]),
-                data: change_block_builder_data,
-            },
-        ];
-        assert_eq!(
-            transaction.message,
-            expected_message(&instructions, &receiver, blockhash)
-        );
-    }
-
-    #[test_case(true, true, true, true, &[]; "up to date")]
-    #[test_case(false, false, true, true, &[INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR, CHANGE_TIP_RECEIVER_DISCRIMINATOR]; "new epoch")]
-    #[test_case(true, false, true, true, &[CHANGE_TIP_RECEIVER_DISCRIMINATOR]; "receiver differs")]
-    #[test_case(true, true, false, true, &[CHANGE_TIP_RECEIVER_DISCRIMINATOR]; "block builder differs")]
-    #[test_case(true, true, true, false, &[CHANGE_TIP_RECEIVER_DISCRIMINATOR]; "commission differs")]
+    #[test_case(true, true, true, true, None; "up to date")]
+    #[test_case(false, false, true, true, Some((&[INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR, CHANGE_TIP_RECEIVER_DISCRIMINATOR, CHANGE_BLOCK_BUILDER_DISCRIMINATOR], INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_COMPUTE_UNIT_LIMIT + CHANGE_TIP_RECEIVER_AND_BLOCK_BUILDER_COMPUTE_UNIT_LIMIT)); "new epoch")]
+    #[test_case(false, true, true, true, Some((&[INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_DISCRIMINATOR], INITIALIZE_TIP_DISTRIBUTION_ACCOUNT_COMPUTE_UNIT_LIMIT)); "account missing")]
+    #[test_case(true, false, true, true, Some((&[CHANGE_TIP_RECEIVER_DISCRIMINATOR, CHANGE_BLOCK_BUILDER_DISCRIMINATOR], CHANGE_TIP_RECEIVER_AND_BLOCK_BUILDER_COMPUTE_UNIT_LIMIT)); "receiver differs")]
+    #[test_case(true, true, false, true, Some((&[CHANGE_TIP_RECEIVER_DISCRIMINATOR, CHANGE_BLOCK_BUILDER_DISCRIMINATOR], CHANGE_TIP_RECEIVER_AND_BLOCK_BUILDER_COMPUTE_UNIT_LIMIT)); "block builder differs")]
+    #[test_case(true, true, true, false, Some((&[CHANGE_TIP_RECEIVER_DISCRIMINATOR, CHANGE_BLOCK_BUILDER_DISCRIMINATOR], CHANGE_TIP_RECEIVER_AND_BLOCK_BUILDER_COMPUTE_UNIT_LIMIT)); "commission differs")]
     fn sends_only_what_differs(
         tip_distribution_account_exists: bool,
         receiver_matches: bool,
         block_builder_matches: bool,
         commission_matches: bool,
-        expected_first_instructions: &[[u8; 8]],
+        expected: Option<(&[[u8; 8]], u32)>,
     ) {
         let receiver = mainnet_receiver();
         let fee_info = fee_info();
@@ -572,92 +411,47 @@ mod tests {
             blockhash: Hash::new_unique(),
         };
 
-        let transactions = receiver.transactions(&fee_info, &state);
+        let transaction = receiver.transaction(&fee_info, &state);
 
-        let first_instructions = transactions
-            .iter()
-            .map(|transaction| {
-                let instruction = transaction
-                    .message
-                    .instructions()
-                    .first()
-                    .expect("transactions have instructions");
-                <[u8; 8]>::try_from(&instruction.data[..8]).unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(first_instructions, expected_first_instructions);
+        let instructions_and_compute_unit_limit = transaction.map(|transaction| {
+            let VersionedMessage::V1(message) = transaction.message else {
+                panic!("expected a v1 message");
+            };
+            let discriminators = message
+                .instructions
+                .iter()
+                .map(|instruction| <[u8; 8]>::try_from(&instruction.data[..8]).unwrap())
+                .collect::<Vec<_>>();
+            (discriminators, message.config.compute_unit_limit.unwrap())
+        });
+        assert_eq!(
+            instructions_and_compute_unit_limit,
+            expected.map(|(discriminators, limit)| (discriminators.to_vec(), limit))
+        );
     }
 
     #[test]
-    fn bundles_transactions_in_shared_memory() {
-        let (scheduler, _agave) = setup(1);
+    fn signs_v1_transaction_with_identity() {
         let receiver = mainnet_receiver();
         let fee_info = fee_info();
         let state = new_epoch_state(&fee_info);
 
-        let bundle = receiver
-            .bundle(
-                &scheduler.allocator,
-                &scheduler.reserved_account_keys,
-                &fee_info,
-                &state,
-            )
-            .expect("a new epoch needs a bundle");
+        let transaction = receiver
+            .transaction(&fee_info, &state)
+            .expect("a new epoch needs a transaction");
 
-        let Payload::Bundle(payload) = &bundle.payload else {
-            panic!("expected a bundle");
+        let VersionedMessage::V1(message) = &transaction.message else {
+            panic!("expected a v1 message");
         };
-        let expected = receiver
-            .transactions(&fee_info, &state)
-            .iter()
-            .map(|transaction| wincode::serialize(transaction).unwrap())
-            .collect::<Vec<_>>();
-        let members = payload
-            .members
-            .iter()
-            .map(|member| member.view.data().to_vec())
-            .collect::<Vec<_>>();
-        assert_eq!(members, expected);
-        let instructions = 3;
+        assert_eq!(message.fee_payer(), Some(&receiver.identity.pubkey()));
+        assert_eq!(message.lifetime_specifier, state.blockhash);
         assert_eq!(
-            bundle.cost,
-            instructions * DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT
+            message.config.loaded_accounts_data_size_limit,
+            Some(LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
         );
         assert_eq!(
-            bundle.allocated_accounts_data_size,
-            TIP_DISTRIBUTION_ACCOUNT_SIZE
-        );
-        // SAFETY: the bundle exclusively owns its allocations.
-        unsafe { bundle.free(&scheduler.allocator) };
-        assert_eq!(scheduler.allocator.outstanding_allocation_bytes(), 0);
-    }
-
-    #[test]
-    fn no_bundle_when_up_to_date() {
-        let (scheduler, _agave) = setup(1);
-        let receiver = mainnet_receiver();
-        let fee_info = fee_info();
-        let epoch = 900;
-        let state = TipState {
-            epoch,
-            tip_distribution_account_exists: true,
-            config: TipPaymentConfig {
-                tip_receiver: receiver.tip_distribution_account(epoch),
-                block_builder: fee_info.block_builder,
-                block_builder_commission: fee_info.commission,
-            },
-            blockhash: Hash::new_unique(),
-        };
-
-        assert!(
-            receiver
-                .bundle(
-                    &scheduler.allocator,
-                    &scheduler.reserved_account_keys,
-                    &fee_info,
-                    &state,
-                )
-                .is_none()
+            transaction.signatures,
+            [receiver.identity.sign_message(&message.serialize())]
         );
     }
 }

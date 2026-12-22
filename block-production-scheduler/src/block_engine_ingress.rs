@@ -6,6 +6,7 @@ use {
     agave_scheduling_utils::transaction_ptr::{OwnedTransactionPtr, TransactionPtr},
     core::num::NonZeroUsize,
     rts_alloc::Allocator,
+    solana_perf::packet::BytesPacket,
 };
 
 const MAX_BLOCK_ENGINE_PACKETS_PER_ITERATION: NonZeroUsize = NonZeroUsize::new(256).unwrap();
@@ -35,7 +36,7 @@ impl Scheduler {
                     received = received.saturating_add(batch.len());
                     let mut transactions = batch.iter().filter_map(|packet| {
                         Some((
-                            copy_to_allocator(&self.allocator, packet.data(..)?)?,
+                            copy_to_allocator(&self.allocator, packet)?,
                             BLOCK_ENGINE_PACKET_META,
                         ))
                     });
@@ -62,10 +63,11 @@ impl Scheduler {
     }
 }
 
-pub(super) fn copy_to_allocator<'a>(
+fn copy_to_allocator<'a>(
     allocator: &'a Allocator,
-    data: &[u8],
+    packet: &BytesPacket,
 ) -> Option<OwnedTransactionPtr<'a>> {
+    let data = packet.data(..)?;
     let size = u32::try_from(data.len()).ok()?;
     let ptr = allocator.allocate(size)?;
     // SAFETY: the fresh allocation holds `data.len()` bytes, is exclusively ours and does not
@@ -91,7 +93,7 @@ mod tests {
         agave_scheduler_handshake::AgaveSession,
         core::ptr::NonNull,
         shaq::spsc::Producer,
-        solana_perf::packet::{BytesPacket, BytesPacketBatch},
+        solana_perf::packet::BytesPacketBatch,
         std::assert_matches,
     };
 

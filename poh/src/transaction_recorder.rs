@@ -53,6 +53,7 @@ impl TransactionRecorder {
         &self,
         bank_id: BankId,
         transactions: Vec<VersionedTransaction>,
+        all_or_nothing: bool,
     ) -> RecordTransactionsSummary {
         let mut record_transactions_timings = RecordTransactionsTimings::default();
         let mut starting_transaction_index = None;
@@ -61,7 +62,8 @@ impl TransactionRecorder {
             let (hash, hash_us) = measure_us!(hash_transactions(&transactions));
             record_transactions_timings.hash_us = Saturating(hash_us);
 
-            let (res, poh_record_us) = measure_us!(self.record(bank_id, hash, transactions));
+            let (res, poh_record_us) =
+                measure_us!(self.record(bank_id, hash, transactions, all_or_nothing));
             record_transactions_timings.poh_record_us = Saturating(poh_record_us);
 
             match res {
@@ -105,8 +107,9 @@ impl TransactionRecorder {
         bank_id: BankId,
         mixin: Hash,
         transactions: Vec<VersionedTransaction>,
+        all_or_nothing: bool,
     ) -> Result<Option<usize>, RecordSenderError> {
         self.record_sender
-            .try_send(Record::new(mixin, transactions, bank_id))
+            .try_send(Record::new(mixin, transactions, bank_id, all_or_nothing))
     }
 }

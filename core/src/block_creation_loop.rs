@@ -36,7 +36,9 @@ use {
     solana_measure::measure::Measure,
     solana_perf::packet::{BytesPacket, Meta, PacketBatch, bytes::Bytes},
     solana_poh::{
-        poh_recorder::{GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError},
+        poh_recorder::{
+            GRACE_TICKS_FACTOR, MAX_GRACE_SLOTS, PohRecorder, PohRecorderError, Record,
+        },
         record_channels::RecordReceiver,
     },
     solana_pubkey::Pubkey,
@@ -252,6 +254,22 @@ enum StartLeaderError {
     /// PoH recorder failed while starting or completing a leader block.
     #[error("PoH recorder failed: {0}")]
     PohRecorder(#[from] PohRecorderError),
+}
+
+#[derive(Default)]
+struct AccumulatedTxs {
+    recorded: Vec<VersionedTransaction>,
+    reschedulable: Vec<bool>,
+}
+
+impl AccumulatedTxs {
+    fn extend(&mut self, record: &Record) {
+        self.recorded.extend(record.transactions.iter().cloned());
+        self.reschedulable.extend(core::iter::repeat_n(
+            !record.all_or_nothing,
+            record.transactions.len(),
+        ));
+    }
 }
 
 /// The block creation loop.
@@ -779,7 +797,7 @@ fn record_and_complete_block(
     block_timer: &mut Instant,
     block_timeout: Duration,
 ) -> Result<(), PohRecorderError> {
-    let mut accumulated_txs = vec![];
+    let mut accumulated_txs = AccumulatedTxs::default();
     let mut records_shutdown = false;
     let window_has_moved_on = loop {
         if ctx.exit.load(Ordering::Relaxed) {
@@ -839,7 +857,7 @@ fn record_and_complete_block(
                 ctx.record_receiver.on_received_record();
 
                 if optimistic_parent.is_some() {
-                    accumulated_txs.extend(record.transactions.iter().cloned());
+                    accumulated_txs.extend(&record);
                 }
 
                 ctx.poh_recorder.write().unwrap().record(
@@ -950,7 +968,7 @@ fn process_parent_ready(
     info: LeaderWindowInfo,
     bank_slot: Slot,
     optimistic_parent: &mut Option<Block>,
-    accumulated_txs: &mut Vec<VersionedTransaction>,
+    accumulated_txs: &mut AccumulatedTxs,
     block_timer: &mut Instant,
     records_shutdown: &mut bool,
 ) -> Result<bool, PohRecorderError> {
@@ -1043,7 +1061,7 @@ fn handle_parent_ready(
     slot_metrics: &mut SlotMetrics,
     leader_window_info: LeaderWindowInfo,
     optimistic_parent_block: Block,
-    mut accumulated_txs: Vec<VersionedTransaction>,
+    mut accumulated_txs: AccumulatedTxs,
     block_timer: &mut Instant,
 ) -> Result<Option<Arc<Bank>>, PohRecorderError> {
     if leader_window_info.parent_block == optimistic_parent_block {
@@ -1095,7 +1113,11 @@ fn handle_parent_ready(
         .clear_bank(slot)
         .map_err(|_| PohRecorderError::ResetBankError(old_parent_slot, new_parent_slot))?;
     ctx.poh_recorder.write().unwrap().clear_bank(true);
-    let accumulated_txs = Arc::new(accumulated_txs);
+    let AccumulatedTxs {
+        recorded,
+        reschedulable,
+    } = accumulated_txs;
+    let recorded = Arc::new(recorded);
 
     if let Some(transaction_status_sender) = &ctx.transaction_status_sender {
         // TSS processes the prefix writes, this purge, and the rescheduled suffix writes in
@@ -1104,7 +1126,7 @@ fn handle_parent_ready(
             .send_purge_transaction_history_for_slot(
                 slot,
                 TransactionHistoryPurgeSource::LeaderWindow,
-                TransactionHistoryPurgeInput::Leader(Arc::clone(&accumulated_txs)),
+                TransactionHistoryPurgeInput::Leader(Arc::clone(&recorded)),
                 /*wait_until_finished:*/ false,
             )
             .map_err(|err| PohRecorderError::PurgeTransactionHistory(slot, err))?;
@@ -1135,9 +1157,13 @@ fn handle_parent_ready(
     update_leader_window_clock(ctx, slot, *block_timer);
 
     // Re-inject accumulated transactions back to banking stage for rescheduling
-    let packets: Vec<BytesPacket> = accumulated_txs
+    let packets: Vec<BytesPacket> = recorded
         .iter()
-        .filter_map(|tx| {
+        .zip(reschedulable)
+        .filter_map(|(tx, is_reschedulable)| {
+            if !is_reschedulable {
+                return None;
+            }
             let serialized = wincode::serialize(tx)
                 .inspect_err(|e| {
                     error!(
@@ -1186,13 +1212,13 @@ fn update_leader_window_clock(ctx: &LeaderContext, slot: Slot, started_at: Insta
 fn shutdown_and_drain_record_receiver(
     poh_recorder: &RwLock<PohRecorder>,
     record_receiver: &mut RecordReceiver,
-    mut accumulated_txs: Option<&mut Vec<VersionedTransaction>>,
+    mut accumulated_txs: Option<&mut AccumulatedTxs>,
 ) -> Result<(), PohRecorderError> {
     record_receiver.shutdown();
 
     for record in record_receiver.drain_after_shutdown() {
         if let Some(accumulated_txs) = accumulated_txs.as_deref_mut() {
-            accumulated_txs.extend(record.transactions.iter().cloned());
+            accumulated_txs.extend(&record);
         }
 
         poh_recorder
@@ -2184,11 +2210,13 @@ mod tests {
 
         create_and_insert_leader_bank(1, root_bank, 0, &mut ctx).unwrap();
         let bank_id = ctx.poh_recorder.read().unwrap().bank().unwrap().bank_id();
+        let all_or_nothing = false;
         record_sender
             .try_send(Record::new(
                 Hash::new_unique(),
                 vec![versioned_transfer(1)],
                 bank_id,
+                all_or_nothing,
             ))
             .unwrap();
 
@@ -2320,14 +2348,19 @@ mod tests {
         );
 
         let accumulated_tx = versioned_transfer(1);
-        let drained_tx = versioned_transfer(2);
-        record_sender
-            .try_send(Record::new(
-                Hash::new_unique(),
-                vec![drained_tx.clone()],
-                optimistic_bank_id,
-            ))
-            .unwrap();
+        let accumulated_all_or_nothing_tx = versioned_transfer(2);
+        let drained_tx = versioned_transfer(3);
+        let drained_all_or_nothing_tx = versioned_transfer(4);
+        for (tx, all_or_nothing) in [(&drained_tx, false), (&drained_all_or_nothing_tx, true)] {
+            record_sender
+                .try_send(Record::new(
+                    Hash::new_unique(),
+                    vec![tx.clone()],
+                    optimistic_bank_id,
+                    all_or_nothing,
+                ))
+                .unwrap();
+        }
 
         // The new parent arrives with the parent ready; when it replaces the optimistic parent at
         // the same slot, the optimistic parent is cleared first
@@ -2368,7 +2401,13 @@ mod tests {
                 slot: optimistic_parent_slot,
                 block_id: optimistic_parent_block_id,
             },
-            vec![accumulated_tx.clone()],
+            AccumulatedTxs {
+                recorded: vec![
+                    accumulated_tx.clone(),
+                    accumulated_all_or_nothing_tx.clone(),
+                ],
+                reschedulable: vec![true, false],
+            },
             &mut Instant::now(),
         )
         .unwrap()
@@ -2382,7 +2421,13 @@ mod tests {
         };
         assert_eq!(
             purge_transactions.as_slice(),
-            &[accumulated_tx.clone(), drained_tx.clone()]
+            &[
+                accumulated_tx.clone(),
+                accumulated_all_or_nothing_tx.clone(),
+                drained_tx.clone(),
+                drained_all_or_nothing_tx.clone(),
+            ],
+            "all-or-nothing transactions are purged like any other abandoned transaction"
         );
 
         assert_eq!(new_bank.slot(), leader_slot);
@@ -2445,9 +2490,11 @@ mod tests {
         assert_eq!(update_parent.new_parent_block_id, new_parent_block_id);
 
         let rescheduled = recv_rescheduled_transactions(&banking_stage_receiver);
-        assert_eq!(rescheduled.len(), 2);
-        assert!(rescheduled.contains(&accumulated_tx));
-        assert!(rescheduled.contains(&drained_tx));
+        assert_eq!(
+            rescheduled,
+            [accumulated_tx, drained_tx],
+            "all-or-nothing transactions must not be re-injected individually"
+        );
 
         drop(leader_window_info_sender);
     }

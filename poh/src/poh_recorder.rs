@@ -139,14 +139,23 @@ pub struct Record {
     pub mixin: Hash,
     pub transactions: Vec<VersionedTransaction>,
     pub bank_id: BankId,
+    /// Transactions from an all-or-nothing batch. Never re-sent individually after a sad leader
+    /// handover.
+    pub all_or_nothing: bool,
 }
 
 impl Record {
-    pub fn new(mixin: Hash, transactions: Vec<VersionedTransaction>, bank_id: BankId) -> Self {
+    pub fn new(
+        mixin: Hash,
+        transactions: Vec<VersionedTransaction>,
+        bank_id: BankId,
+        all_or_nothing: bool,
+    ) -> Self {
         Self {
             mixin,
             transactions,
             bank_id,
+            all_or_nothing,
         }
     }
 }

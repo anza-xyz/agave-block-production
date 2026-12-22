@@ -818,6 +818,7 @@ mod tests {
                 mixin: Hash::new_unique(),
                 transactions: vec![VersionedTransaction::from(test_tx())],
                 bank_id: bank.bank_id(),
+                all_or_nothing: false,
             })
             .unwrap();
 

@@ -1368,7 +1368,8 @@ mod tests {
             system_transaction::transfer(&keypair2, &pubkey2, 1, genesis_config.hash()).into(),
         ];
 
-        let summary = recorder.record_transactions(bank.bank_id(), txs.clone());
+        let all_or_nothing = false;
+        let summary = recorder.record_transactions(bank.bank_id(), txs.clone(), all_or_nothing);
         assert!(summary.result.is_ok());
         assert_eq!(
             record_receiver.try_recv().unwrap().transactions,
@@ -1380,7 +1381,7 @@ mod tests {
         // record_transactions should throw MaxHeightReached
         let next_bank_id = bank.bank_id_generator().next();
         let RecordTransactionsSummary { result, .. } =
-            recorder.record_transactions(next_bank_id, txs);
+            recorder.record_transactions(next_bank_id, txs, all_or_nothing);
         assert_matches!(result, Err(PohRecorderError::MaxHeightReached));
         // Should receive nothing from PohRecorder b/c record failed
         assert!(record_receiver.try_recv().is_err());

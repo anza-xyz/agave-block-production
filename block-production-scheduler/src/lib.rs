@@ -49,6 +49,14 @@ mod progress_tracker;
 mod resolved_transaction;
 mod schedule;
 mod scheduling_details;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "tip receiver transactions are sent by upcoming tip handling"
+    )
+)]
+mod tip_program;
 mod tpu_ingress;
 #[cfg_attr(
     not(test),
